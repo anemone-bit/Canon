@@ -1,0 +1,812 @@
+/* Canon 设计系统 · 纸面 + 晴空
+ * 浅蓝底上放一整张白纸：导航在底上，内容都在纸上。只用本地资源（页面不得引用任何公网资源）。
+ * 颜色一律走 token；深色模式只重定义 token，不重写规则。
+ * 每一对「文字色 × 底色」的对比度由 styles/tokens.spec.ts 把关。 */
+
+:root {
+  color-scheme: light;
+
+  --ground:      #f1f7fc;   /* 纸外面的底：导航栏、纸的四边 */
+  --bg:          #ffffff;   /* 纸：所有页面的底 */
+  --bg-soft:     #f1f7fc;   /* 纸上的色块：分区、代码块、表单 */
+  --bg-sunken:   #e9f1f9;   /* 填充：分段控件底、标签、骨架屏 */
+  --surface:     #ffffff;   /* 输入框、浮层 */
+  --seg-on:      #ffffff;   /* 分段控件选中的那一格 */
+  --hover:       rgba(23, 103, 184, .05);
+  --nav-on:      rgba(23, 103, 184, .08);
+  --line:        #e4ecf3;
+  --line-soft:   #edf3f8;
+  --line-strong: #d2dee9;   /* 输入框、次按钮的边 */
+
+  --fg:     #1b2733;
+  --fg-mid: #4d5c6a;
+  --fg-dim: #5c6b79;
+
+  /* --pop 最亮的那档天蓝，只给图形用（logo、图标、圆点），不拿来写字。
+     --accent 是「文字 / 图标」用的蓝；实心底（少数主按钮）一律用 --accent-solid。 */
+  --pop:          #4a9ae8;
+  --accent:       #1767b8;
+  --accent-solid: #1d6fc4;
+  --accent-hover: #175fa9;   /* 实心底悬停 */
+  --accent-soft:  #e2effb;
+  --accent-line:  #c8dff5;
+  --link:         #1767b8;
+
+  --ok:   #17714a;  --ok-bg:   #e8f6ee;  --ok-line:   #c3e5d2;
+  --warn: #8a5a0a;  --warn-bg: #fdf5e3;  --warn-line: #f0ddae;
+  --bad:  #b93139;  --bad-bg:  #fdeff0;  --bad-line:  #f3cfd2;
+  --bad-solid: #b93139;
+
+  --mark:    #d9eafb;   /* 检索命中 */
+  --code-bg: #f1f7fc;
+  --code-fg: #1767b8;
+
+  --r-sm:   6px;
+  --r:      10px;
+  --r-card: 16px;
+  --r-lg:   18px;
+  --r-tile: 9px;
+  --r-sheet: 22px;
+  --pill:   999px;
+
+  /* 纸上不用阴影分层，阴影只给浮层。 */
+  --shadow-lift: 0 12px 30px -20px rgba(28, 111, 196, .55);  /* 首页与检索页的大搜索框 */
+  --shadow-lg: 0 18px 44px -18px rgba(27, 64, 101, .30), 0 0 0 1px rgba(27, 64, 101, .07);
+
+  /* 桌面：左边一条图标栏，右边一张四边各留 --sheet-gap 的纸。整页仍由窗口滚动，
+     所以吸顶的东西都从 --top-offset 起算，占满一屏的页面高 --page-h。 */
+  --rail-w:     86px;
+  --tree-w:     248px;
+  --topbar-h:   60px;
+  --sheet-gap:  12px;
+  --top-offset: calc(var(--topbar-h) + var(--sheet-gap));
+  --page-h:     calc(100dvh - var(--topbar-h) - 2 * var(--sheet-gap));
+
+  --sans: "Figtree Variable", "Noto Sans SC Variable", system-ui, -apple-system, "PingFang SC",
+          "Microsoft YaHei", sans-serif;
+  --mono: "JetBrains Mono", "Noto Sans SC Variable", ui-monospace, Consolas, monospace;
+}
+
+/* 深色只认 <html data-theme="dark">（「我的」里有外观开关；「跟随系统」由 stores/theme.ts
+   与 index.html 的内联脚本换算成 light / dark 写进属性）。别再写 prefers-color-scheme：它绕得过开关。
+   深色里底比纸暗：纸上的色块用底的颜色，看着是凹进去的。 */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --ground:      #12161b;
+  --bg:          #181f27;
+  --bg-soft:     #12161b;
+  --bg-sunken:   #222b35;
+  --surface:     #181f27;
+  --seg-on:      #35414e;
+  --hover:       rgba(143, 193, 242, .06);
+  --nav-on:      rgba(143, 193, 242, .10);
+  --line:        #26303a;
+  --line-soft:   #212a33;
+  --line-strong: #36424e;
+
+  --fg:     #e4e9ee;
+  --fg-mid: #adb8c2;
+  --fg-dim: #95a1ad;
+
+  --accent:      #8fc1f2;
+  --accent-soft: #1b2f45;
+  --accent-line: #2b4866;
+  --link:        #8fc1f2;
+
+  --ok:   #6fcf9f;  --ok-bg:   #15291f;  --ok-line:   #244735;
+  --warn: #e3bd6d;  --warn-bg: #2c2517;  --warn-line: #4d401f;
+  --bad:  #f1979b;  --bad-bg:  #321b1e;  --bad-line:  #5a2c31;
+
+  --mark:    #234263;
+  --code-bg: #12161b;
+  --code-fg: #8fc1f2;
+
+  /* 深色下阴影看不见，浮层改靠一圈亮边。 */
+  --shadow-lift: none;
+  --shadow-lg: 0 18px 44px -14px rgba(0, 0, 0, .6), 0 0 0 1px rgba(255, 255, 255, .09);
+}
+
+* { box-sizing: border-box; }
+/* 滚动条的位置一直留着：有没有滚动条的两页之间切换，纸不会忽宽忽窄。 */
+html { -webkit-text-size-adjust: 100%; }
+@media (min-width: 901px) { html { scrollbar-gutter: stable; } }
+
+body {
+  margin: 0;
+  font-family: var(--sans);
+  font-size: 15px;
+  line-height: 1.7;
+  color: var(--fg);
+  background: var(--ground);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+:where(a, button, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+code, kbd, samp, pre { font-family: var(--mono); }
+/* 行内 code 不描边：中文段落里它出现得极密，带框就像一路打补丁。 */
+code {
+  font-size: .85em;
+  /* 界面里的 code（路径、commit、用户 id）用次要文字色；正文里的在下面单独给强调色。 */
+  color: var(--fg-mid);
+  background: var(--code-bg);
+  padding: .18em .45em;
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+pre code { color: inherit; background: none; padding: 0; font-size: 1em; }
+/* 文档正文与问答气泡里的行内代码用强调色（DocBody 渲染进 .doc-body，
+   问答回答渲染进 .bubble.md）。 */
+.doc-body code, .bubble.md code { color: var(--code-fg); }
+/* 上一条的特异性高过 `pre code`，不单独压回来代码块会整块变蓝。 */
+.doc-body pre code, .bubble.md pre code { color: inherit; }
+mark { background: var(--mark); color: inherit; border-radius: 3px; padding: 0 .08em; }
+
+/* 宽屏上整体放大一档：14 寸和 27 寸看同样大小的字，后者会显得很小气。 */
+@media (min-width: 1500px) { body { font-size: 16px; } }
+/* 超宽屏再放大一档。 */
+@media (min-width: 2200px) { body { font-size: 17px; } }
+
+h1, h2, h3, h4 { line-height: 1.4; font-weight: 600; letter-spacing: -.01em; }
+h1 { font-size: 1.75rem; margin: 0 0 .5rem; }
+h2 { font-size: 1.1rem; margin: 2rem 0 .75rem; }
+h3 { font-size: 1rem; margin: 1.4rem 0 .5rem; }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2rem 0; }
+::selection { background: var(--accent-soft); }
+
+/* 原生 <dialog> 统一成浮层的样子：不写这条，浏览器会画一圈粗黑框。
+   组件自己的类样式（AskDialog 的 .dlg 等）特异性更高，照旧优先。--shadow-lg 里自带一圈 1px 细边，
+   所以不另画 border。 */
+dialog {
+  border: 0;
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  color: var(--fg);
+  padding: 1.25rem 1.35rem 1.1rem;
+  box-shadow: var(--shadow-lg);
+}
+/* ::backdrop 在部分浏览器里拿不到页面上的 CSS 变量，遮罩色只能写死；和 AppShell 抽屉遮罩同一个色。 */
+dialog::backdrop {
+  background: rgb(20 38 56 / 0.32);
+  backdrop-filter: blur(2px);
+}
+
+* { scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-thumb { background: var(--line-strong); border-radius: var(--pill); }
+*::-webkit-scrollbar-thumb:hover { background: var(--fg-dim); }
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* ── 文字装饰 ─────────────────────────────────────── */
+
+/* 说明段限宽：一行 60 多个汉字没人读得完。 */
+.lede { color: var(--fg-mid); margin: 0 0 1.4rem; max-width: 42rem; line-height: 1.75; }
+.hint { color: var(--fg-dim); font-size: .86rem; }
+.empty { color: var(--fg-dim); }
+.warn-text { color: var(--warn); font-weight: 500; }
+.mono { font-family: var(--mono); font-size: .875em; }
+.dim { color: var(--fg-dim); }
+.num { font-variant-numeric: tabular-nums; }
+.nowrap { white-space: nowrap; }
+
+/* 只给读屏器：视觉上藏起来，但留在无障碍树里（display: none 会连它一起拿掉）。 */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.count {
+  display: inline-block;
+  color: var(--fg-dim);
+  font-size: .78rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+h1 .count, h2 .count {
+  background: var(--bg-sunken);
+  border-radius: var(--pill);
+  padding: .05rem .5rem;
+  vertical-align: middle;
+  margin-left: .25rem;
+}
+
+/* 分组标签不再全大写：中文界面里大写英文只是更难读。 */
+.section-label {
+  font-size: .75rem;
+  font-weight: 500;
+  letter-spacing: .03em;
+  color: var(--fg-dim);
+}
+
+/* ── 徽章与 chip ───────────────────────────────────── */
+
+/* 徽章去掉描边，只留浅色底 + 圆点。边框位置留着（透明），换档时尺寸不跳。 */
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .34rem;
+  padding: .05rem .55rem;
+  border-radius: var(--pill);
+  border: 1px solid transparent;
+  font-size: .75rem;
+  font-weight: 500;
+  line-height: 1.55;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+.badge::before {
+  content: "";
+  width: 5px; height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.badge-ok      { background: var(--ok-bg);       color: var(--ok); }
+.badge-warn    { background: var(--warn-bg);     color: var(--warn); }
+.badge-bad     { background: var(--bad-bg);      color: var(--bad); }
+.badge-unknown { background: var(--bg-sunken);   color: var(--fg-dim); }
+.badge-info    { background: var(--accent-soft); color: var(--link); }
+
+/* tagchip：标签、服务名、元信息这类「可点的小标签」。
+   叫 .tagchip 不叫 .chip：组件里 scoped 的 .chip
+   是完全不同的东西，一个全局 .chip 会把它们的样式弄乱。 */
+.tagchip {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  height: 1.625rem;
+  padding: 0 .6rem;
+  border-radius: var(--r);
+  background: var(--bg-sunken);
+  color: var(--fg-mid);
+  font-size: .8rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+a.tagchip:hover { background: var(--nav-on); color: var(--fg); text-decoration: none; }
+
+/* ── 表单控件 ─────────────────────────────────────── */
+
+input, select, textarea, button { font-family: inherit; font-size: .9rem; }
+
+input[type=text], input[type=search], input[type=password], input[type=date],
+input[type=file], select, textarea {
+  padding: .45rem .7rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--fg);
+  transition: border-color .13s ease, box-shadow .13s ease;
+}
+input:hover:not(:disabled), select:hover, textarea:hover {
+  border-color: color-mix(in srgb, var(--fg-dim) 45%, var(--line-strong));
+}
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+input::placeholder, textarea::placeholder { color: var(--fg-dim); }
+textarea { line-height: 1.6; resize: vertical; }
+select { cursor: pointer; }
+
+/* 下拉框自绘箭头：系统箭头在 Windows 上是一块灰方块，和这套样式不搭。
+   图是本地 data URI，不是外链。必须写在上面那条 `background` 简写之后，否则会被它清掉。 */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 2rem;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235c6b79' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  background-size: 14px;
+}
+/* 深色下箭头换成深色的弱化色。选择器比浅色那条多一个属性，权重高，不靠先后。 */
+:root[data-theme='dark'] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2395a1ad' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+input[type=checkbox], input[type=radio] { accent-color: var(--accent-solid); margin-right: .15rem; }
+/* 滑块自己画：浏览器自带的轨道在深色下是一条白杠。 */
+input[type=range] { appearance: none; height: 4px; padding: 0; border: 0; border-radius: 99px; background: var(--line-strong); }
+input[type=range]::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border-radius: 50%; background: var(--pop); }
+input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border: 0; border-radius: 50%; background: var(--pop); }
+
+/* 按钮一律不带阴影。 */
+button, .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  padding: .42rem 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--fg);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background .13s ease, border-color .13s ease, color .13s ease;
+}
+button:hover:not(:disabled), .button:hover {
+  background: var(--bg-soft);
+  text-decoration: none;
+  color: var(--fg);
+}
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.primary, .button.primary {
+  background: var(--accent-solid);
+  border-color: var(--accent-solid);
+  color: #fff;
+  font-weight: 500;
+}
+button.primary:hover:not(:disabled), .button.primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+  color: #fff;
+}
+/* 柔和按钮：浅蓝底蓝字，用在「问答」这类常驻但不抢戏的入口。 */
+button.soft, .button.soft {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--link);
+  font-weight: 500;
+}
+button.soft:hover:not(:disabled), .button.soft:hover, button.soft[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  border-color: transparent;
+  color: var(--link);
+}
+button.danger { color: var(--bad); border-color: var(--bad-line); }
+button.danger:hover:not(:disabled) { background: var(--bad-bg); border-color: var(--bad); }
+/* 危险的主按钮（比如「直接删除文档」）：整颗变红，别落成蓝底红字的杂拌 */
+button.primary.danger, .button.primary.danger {
+  background: var(--bad-solid);
+  border-color: var(--bad-solid);
+  color: #fff;
+}
+button.primary.danger:hover:not(:disabled), .button.primary.danger:hover {
+  background: color-mix(in srgb, var(--bad-solid) 85%, #000);
+  border-color: color-mix(in srgb, var(--bad-solid) 85%, #000);
+  color: #fff;
+}
+button.ghost, .button.ghost { background: none; border-color: transparent; }
+button.ghost:hover:not(:disabled), .button.ghost:hover { background: var(--hover); }
+/* ghost 叠了 danger（比如消息里的删除按钮）：两条 hover 规则特异度打平，源码顺序上 ghost 赢，
+   hover 会变灰、丢了危险语义——这里单独补一条更具体的选择器把红色 hover 找回来（F4）。 */
+button.ghost.danger:hover:not(:disabled) { background: var(--bad-bg); border-color: var(--bad); }
+/* 图标按钮：32×32、不留内边距。只有图标没有字，调用方必须给 aria-label。 */
+button.icon, .button.icon { width: 2rem; height: 2rem; padding: 0; flex: none; color: var(--fg-mid); }
+button.small, .button.small { padding: .22rem .6rem; font-size: .8rem; }
+
+fieldset { border: 1px solid var(--line); border-radius: var(--r-card); margin: 0; }
+legend {
+  font-size: .75rem;
+  color: var(--fg-dim);
+  font-weight: 500;
+  letter-spacing: .03em;
+  padding: 0 .35rem;
+}
+
+/* ── 通用块 ───────────────────────────────────────── */
+
+.panel {
+  border-radius: var(--r-card);
+  background: var(--bg-soft);
+  padding: .95rem 1.15rem;
+}
+/* 提示条改成 callout：浅色底 + 圆角，不再用左侧色条。 */
+.notice {
+  border: 0;
+  border-radius: 14px;
+  background: var(--bg-soft);
+  color: var(--fg-mid);
+  padding: .75rem 1.1rem;
+  margin: 0 0 1.2rem;
+  font-size: .9rem;
+}
+.notice-bad  { background: var(--bad-bg);  color: var(--bad); }
+.notice-warn { background: var(--warn-bg); color: var(--warn); }
+.notice-ok   { background: var(--ok-bg);   color: var(--ok); }
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .55rem;
+  align-items: center;
+  margin: 0 0 1.5rem;
+  padding: .75rem .9rem;
+  border-radius: var(--r-card);
+  background: var(--bg-soft);
+}
+.toolbar label { display: inline-flex; align-items: center; gap: .35rem; color: var(--fg-mid); font-size: .875rem; }
+
+/* 表格：只有行与行之间的细线，不画外框、不垫表头。 */
+.table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  font-size: .9rem;
+}
+.table th {
+  color: var(--fg-dim);
+  font-size: .8125rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.table th, .table td {
+  border-bottom: 1px solid var(--line);
+  padding: .6rem .9rem;
+  text-align: left;
+  vertical-align: top;
+}
+.table tbody tr:hover { background: var(--hover); }
+.table td code { background: none; padding: 0; color: var(--fg-dim); font-size: .82em; }
+.row-stale { background: color-mix(in srgb, var(--warn-bg) 65%, transparent); }
+.table tbody tr.row-stale:hover { background: var(--warn-bg); }
+.tablewrap { overflow-x: auto; }
+
+/* 卡片网格：卡片是纸上的浅色块，不描边、不带阴影。 */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: .8rem;
+  margin: 1.4rem 0 2rem;
+  max-width: 62rem;
+}
+.card {
+  display: block;
+  border-radius: var(--r-card);
+  padding: 1rem 1.2rem;
+  background: var(--bg-soft);
+  color: var(--fg-mid);
+  font-size: .875rem;
+  transition: background .14s ease;
+}
+a.card:hover {
+  text-decoration: none;
+  background: var(--accent-soft);
+}
+.card .num {
+  display: block;
+  font-size: 1.65rem;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -.02em;
+  color: var(--fg);
+  font-variant-numeric: tabular-nums;
+}
+.card-ok   .num { color: var(--ok); }
+.card-warn .num { color: var(--warn); }
+.card-bad  .num { color: var(--bad); }
+
+/* zone 药丸 */
+.pills { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .5rem; }
+.pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: .45rem;
+  padding: .28rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--pill);
+  background: var(--surface);
+  color: var(--fg-mid);
+  font-size: .875rem;
+}
+.pill:hover {
+  text-decoration: none;
+  border-color: var(--line-strong);
+  background: var(--hover);
+  color: var(--fg);
+}
+.pill-on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--link); }
+
+/* 骨架屏与空态 */
+.skeleton {
+  background: linear-gradient(90deg, var(--bg-sunken) 25%, var(--bg-soft) 37%, var(--bg-sunken) 63%);
+  background-size: 400% 100%;
+  animation: shimmer 1.3s ease-in-out infinite;
+  border-radius: var(--r-sm);
+  height: 1rem;
+  margin: .5rem 0;
+}
+@keyframes shimmer { 0% { background-position: 100% 0 } 100% { background-position: 0 0 } }
+@media (prefers-reduced-motion: reduce) { .skeleton { animation: none } }
+
+.blankslate {
+  border-radius: var(--r-card);
+  padding: 2.4rem 1.5rem;
+  text-align: center;
+  color: var(--fg-dim);
+  background: var(--bg-soft);
+}
+
+/* ── 看板卡片 ─────────────────────────────────────── */
+.board-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  padding: 1rem 1.15rem 1.15rem;
+  min-width: 0;
+}
+/* 标题右边的分段控件或链接放不下时整块掉到下一行，不把标题挤成一字一行。 */
+.board-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .6rem;
+  margin: 0 0 .7rem;
+}
+.board-head h2 { font-size: .94rem; margin: 0; }
+
+/* 列表型看板卡片（最近更新、问题提醒）：行铺满卡片宽，悬停整行变底色。 */
+.board-card.flush { padding: .25rem 0 .5rem; }
+.board-card.flush > .board-head { margin: 0; padding: .85rem 1.25rem .45rem; }
+/* 卡片标题右边的「去库健康」「全屏查看」。 */
+.board-head .more { font-size: .8125rem; white-space: nowrap; }
+
+/* ── 访问管理：输入框样式修正 + 表单卡、复选 chip、读者层角标 ──
+ */
+
+/* 没写 type 的 <input> 本来就是文本框，可上面那条输入框样式只认 input[type=text] 等——
+   漏写 type 的会落回浏览器默认的 2px 内凹边（访问管理的几个表单就是这样）。悬停、聚焦光环、
+   占位符那几条写的是 input:hover / input:focus / input::placeholder，本来就管得到它们。
+   用 :where() 包装不带类型的选择器，这样特异度 (0,0,1) < input:focus (0,1,1)，
+   聚焦规则的强调色边框不会被这条规则的 border 简写覆盖。 */
+input:where(:not([type])) {
+  padding: .45rem .7rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--fg);
+  transition: border-color .13s ease, box-shadow .13s ease;
+}
+
+/* callout 带图标（「左侧图标 + 浅色底 + 圆角 7」）：.notice 本身不动，加 has-icon 才排成两栏。 */
+.notice.has-icon { display: flex; align-items: flex-start; gap: .55rem; }
+.notice.has-icon > svg { flex: none; margin-top: .22rem; }
+
+/* 设置页的表单卡（新建账号、新建角色）：浅色块 + 小标题，
+   字段标签在输入框上方——不再是全大写的小灰字。 */
+.formcard {
+  border-radius: var(--r-lg);
+  background: var(--bg-soft);
+  padding: 1.25rem 1.45rem 1.35rem;
+  margin: 0 0 1.4rem;
+}
+.formcard > h2 { margin: 0 0 .9rem; font-size: .94rem; }
+.formgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .9rem; }
+.formgrid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.formfield {
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+  font-size: .8438rem;
+  font-weight: 500;
+  color: var(--fg-mid);
+}
+.formfield input, .formfield select, .formfield textarea { width: 100%; font-weight: 400; }
+.formfield input, .formfield select { height: 38px; }
+.formfoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem 1rem;
+  margin-top: 1rem;
+}
+.formfoot .hint { margin: 0; }
+@media (max-width: 900px) {
+  .formgrid, .formgrid.cols-2 { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* 带边框的复选 chip（「角色用带边框的复选 chip」）：勾上变浅蓝。 */
+.checkchip {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  height: 32px;
+  padding: 0 .75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--fg-mid);
+  font-size: .8125rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.checkchip input { margin: 0; }
+.checkchip:hover { border-color: var(--accent-line); }
+.checkchip.on { border-color: var(--accent-line); background: var(--accent-soft); color: var(--link); }
+
+/* 读者层角标（访问管理；「L0 改成浅灰小标签，不再是绿框」）：L0 / L1 浅灰；L2 内部过程黄、
+   L3 敏感红，颜色读 token——原来写死的四个颜色深色下不跟着变。 */
+.tiertag {
+  display: inline-flex;
+  align-items: center;
+  height: 1.125rem;
+  padding: 0 .35rem;
+  border-radius: 4px;
+  background: var(--bg-sunken);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: .6875rem;
+  line-height: 1;
+}
+.tiertag[data-tier='L2'] { background: var(--warn-bg); color: var(--warn); }
+.tiertag[data-tier='L3'] { background: var(--bad-bg); color: var(--bad); }
+
+/* ── 问答：接入球的尺寸与它占掉的右下角 ─────────────────────
+   ConnectFab 固定在视口右下角（右边、底边各 --fab-gap）。凡是会一直贴在视口右下角的
+   东西——文档页吸顶的右栏、问答页的输入卡——都读 --fab-clear 让出这一角，
+   不各自去猜球有多大。 */
+:root {
+  --fab-size: 46px;
+  --fab-gap: 28px;
+  --fab-clear: calc(var(--fab-size) + 2 * var(--fab-gap));
+}
+
+/* ── 工具与设置 ──────────────────────────────
+ * 库健康、MCP token、提交补充几页共用的几样东西。各页自己的版面写在各自的 scoped 样式里；
+ * 这里只放全站都该一样的（表格行高）、和设置类页面的页头 / 小节标题 / 空状态卡。
+ * callout 带图标、表单卡、复选 chip、读者层角标在上面的访问管理段里，不重复。 */
+
+/* 表格行高 ≥ 52、表头 40、竖向居中。
+   全站 .table 都这样；目录页 .doctable 自己的规则更具体，不受影响。 */
+.table td { height: 52px; vertical-align: middle; }
+.table th { height: 40px; vertical-align: middle; }
+
+/* 设置类页面的页头：52px 瓦片 + 标题 + 限宽 640 的说明段。 */
+.pagehead { display: flex; align-items: flex-start; gap: 1rem; margin: 0 0 1.6rem; }
+.pagehead h1 { margin: 0; }
+.pagehead .lede { margin: .35rem 0 0; max-width: 640px; }
+
+/* 页内小节标题 + 计数 chip（chip 的样式来自上面的 h2 .count）。 */
+.sechead { display: flex; align-items: center; gap: .5rem; margin: 2rem 0 .7rem; }
+.sechead h2 { margin: 0; font-size: 1.06rem; }
+
+/* 放在浅色块里的空状态（MCP token、库健康）。 */
+.emptycard { border-radius: var(--r-lg); background: var(--bg-soft); }
+
+/* ── 手机 ─────────────────────────
+ * 触控尺寸：图标按钮桌面 32×32、手机 44×44；纸铺满屏幕，不再留边。 */
+@media (max-width: 900px) {
+  :root { --sheet-gap: 0px; --fab-gap: 14px; }
+  body { background: var(--bg); }
+}
+
+/* 手机：图标键 44×44；小号按钮与标签 chip 至少 32 高（原来只有 25 / 26px）。
+   自己定了更具体尺寸的组件（顶栏汉堡已是 44）不受影响；正文里的行内链接按 WCAG 2.5.8 豁免。 */
+@media (max-width: 900px) {
+  button.icon,
+  .button.icon {
+    width: 44px;
+    height: 44px;
+  }
+  button.small,
+  .button.small {
+    min-height: 32px;
+  }
+  .tagchip {
+    height: 32px;
+  }
+  /* 卡头右边的「去库健康」「全屏查看」：字只有 21px 高。 */
+  .board-head .more {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+  }
+}
+
+/* ── 主从两栏的列表页 ─────────────
+ * 修改历史、我的贡献、审核台三页共用：
+ * 左栏一列条目，宽屏上吸顶、自己滚动；右栏只放选中的那一条。≤900px 只显示一栏——没选中时是列表，
+ * 选中了是详情（顶上一颗「返回列表」）。版心同列表页 1100，≥2200px 放到 1380（3057efe 那一档）。
+ * 选中行与访问管理的角色列表同一个做法；用到的文字 × 底色组合都已在 tokens.spec 里。
+ * 容器类叫 .mdsplit 不叫 .md：.md 早被问答回答的 markdown 正文（.bubble.md，ChatMessage）占了，
+ * 全局撞名会把回答的段落和表格逐个塞进这个两列网格。 */
+.mdpage { max-width: 1100px; margin-inline: auto; }
+.mdpage > h1 { margin-bottom: .4rem; }
+.mdsplit {
+  display: grid;
+  grid-template-columns: 20rem minmax(0, 1fr);
+  align-items: start;
+  gap: 1.25rem;
+}
+.mdside {
+  position: sticky;
+  top: calc(var(--top-offset) + 1rem);
+  display: flex;
+  flex-direction: column;
+  gap: .6rem;
+  max-height: calc(var(--page-h) - 1rem - var(--fab-clear));
+  overflow-y: auto;
+  /* 滚动容器会裁掉往外画的焦点环：四周垫 3px，再用负外边距抵回去 */
+  padding: 3px;
+  margin: -3px;
+}
+.mdlist {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--surface);
+}
+.mdlist > li + li { border-top: 1px solid var(--line-soft); }
+.mdrow {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: .2rem;
+  padding: .65rem .9rem .65rem 1rem;
+  color: var(--fg);
+}
+.mdrow:hover { background: var(--hover); color: var(--fg); text-decoration: none; }
+.mdrow[aria-current='page'], .mdrow[aria-current='page']:hover { background: var(--bg-sunken); }
+.mdrow[aria-current='page']::before {
+  content: '';
+  position: absolute;
+  top: .5rem;
+  bottom: .5rem;
+  left: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+/* 列表是 overflow: hidden：焦点环往里画，四边才完整 */
+.mdrow:focus-visible { outline-offset: -2px; }
+.mdrow .l1 { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+.mdrow .l2 {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: var(--fg-mid);
+  font-size: .84rem;
+  overflow-wrap: anywhere;
+}
+.mdrow .l3 { color: var(--fg-dim); font-size: .78rem; overflow-wrap: anywhere; }
+/* 未读圆点：颜色之外，调用方另写一段 .sr-only 文字给读屏 */
+.mdrow .unread { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.mddetail {
+  min-width: 0;
+  padding: 1.1rem 1.3rem 1.3rem;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--surface);
+  scroll-margin-top: calc(var(--top-offset) + 1rem);
+}
+.mdback { display: none; }
+@media (min-width: 2200px) {
+  .mdpage { max-width: 1380px; }
+  .mdsplit { grid-template-columns: 22rem minmax(0, 1fr); }
+}
+@media (max-width: 900px) {
+  .mdsplit { grid-template-columns: minmax(0, 1fr); }
+  .mdside { position: static; max-height: none; overflow: visible; padding: 0; margin: 0; }
+  .mdsplit.has-detail > .mdside { display: none; }
+  .mdsplit:not(.has-detail) > .mddetail { display: none; }
+  .mddetail { padding: .9rem 1rem 1.1rem; }
+  .mdback { display: inline-flex; align-items: center; gap: .35rem; min-height: 44px; margin: 0 0 .4rem; }
+}

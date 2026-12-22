@@ -1,0 +1,36 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "0000000000000000000000000000c002",
+    "token": "verification_token_test",
+    "create_time": "1700000012000000",
+    "event_type": "card.action.trigger",
+    "tenant_key": "tenant_test_0001",
+    "app_id": "cli_test_app_0001"
+  },
+  "event": {
+    "operator": {
+      "tenant_key": "tenant_test_0001",
+      "open_id": "ou_test_user_0001",
+      "union_id": "on_test_user_0001"
+    },
+    "token": "c-callbacktokentest0002",
+    "action": {
+      "value": {
+        "a": "report_submit"
+      },
+      "tag": "button",
+      "timezone": "Asia/Shanghai",
+      "form_value": {
+        "detail": "QSENTINEL 引用的表名写错了",
+        "kind": "wrong"
+      },
+      "name": "submit"
+    },
+    "host": "im_message",
+    "context": {
+      "open_message_id": "om_test_card_0002",
+      "open_chat_id": "oc_test_chat_0001"
+    }
+  }
+}

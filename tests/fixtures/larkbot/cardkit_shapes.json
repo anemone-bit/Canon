@@ -1,0 +1,56 @@
+{
+  "_说明": "2026-12-10 用飞书测试应用实测（python -m canon.larkbot.probe --stream，三轮；客户端是网页版飞书）。不含任何 id。tests/larkbot_helpers.py 里假 Lark 的 CardKit 行为照这里写；没实测到的单列在最后。",
+  "建卡": {
+    "请求": "POST /open-apis/cardkit/v1/cards，体 {type: card_json, data: <卡片 JSON 2.0 字符串>}",
+    "回复": "data.card_id",
+    "正文区是空串的 markdown 元素": "收",
+    "config.streaming_config（print_frequency_ms / print_step / print_strategy）": "收；{default: 40} + {default: 2} 实测约每 50 毫秒出 2 个字（默认约每 100 毫秒 1–2 个字）"
+  },
+  "用 card_id 发消息": {
+    "content": {
+      "type": "card",
+      "data": {
+        "card_id": "<card_id>"
+      }
+    },
+    "私聊 POST /im/v1/messages": "成功，回 message_id",
+    "群里 POST /im/v1/messages/{id}/reply": "成功，回 message_id，卡挂在被回复的那条下面",
+    "卡片回调": "open_message_id 就是发消息时拿回来的 message_id；事件形状与 event_card_button.json 完全一样；回执只带 toast 也收"
+  },
+  "流式推文本": {
+    "请求": "PUT /open-apis/cardkit/v1/cards/{card_id}/elements/{element_id}/content，体 {content: 全文, sequence}",
+    "两个元素各推各的": "成功",
+    "新文本以旧文本开头": "客户端接着打字（打字机效果）",
+    "新文本不以旧文本开头": "成功，整段换掉",
+    "空串": {
+      "code": 99992402,
+      "msg": "field validation failed"
+    },
+    "流式关掉之后": {
+      "code": 300309,
+      "msg": "ErrMsg: streaming mode is closed; "
+    },
+    "流式期间聊天列表的预览": "[生成中...]",
+    "流式期间的链接": "只有 cards.sanitize 留下的本站链接是可点的（DOM 里只有它是 <a>）；裸域名、怪斜杠、邮箱、拆过的外站地址都不是"
+  },
+  "收尾": {
+    "一步": "PUT /open-apis/cardkit/v1/cards/{card_id}，体 {card: {type: card_json, data}, sequence}，新卡 config.streaming_mode=false：成功，卡片变成新卡，预览不再是「生成中」，按钮可点",
+    "两步": "先 PATCH …/settings {settings: '{\"config\": {\"streaming_mode\": false}}', sequence}，再整卡替换：成功",
+    "流式开着时整卡替换成另一张流式卡（streaming_mode=true，正文区空串）": "成功，正文清空，之后还能接着往元素里推（重答时用它清正文）"
+  },
+  "IM 的 PATCH /im/v1/messages/{message_id}": {
+    "对用 card_id 发出的消息": "成功（流式开着时、关掉之后都成功），显示的是 PATCH 上去的卡"
+  },
+  "sequence": {
+    "规则": "同一张卡每次操作都要比上一次大；实测 1、2、3… 逐次加一，中间有一次被拒（300309 / 99992402）之后用下一个数接着发，成功",
+    "不递增": {
+      "code": 300317,
+      "来源": "官方文档，未实测"
+    }
+  },
+  "没实测到的": {
+    "应用没开 cardkit:card:write 时建卡的错误码": "测试应用默认就开着这个权限，量不到；假 Lark 用官方通用的「缺权限」码 99991672",
+    "Lark 国际版": "没有 Lark 应用，没测",
+    "手机客户端上的样子": "没看"
+  }
+}

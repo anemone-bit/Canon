@@ -1,0 +1,32 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "00000000000000000000000000000001",
+    "token": "",
+    "create_time": "1700000001000",
+    "event_type": "im.message.receive_v1",
+    "tenant_key": "tenant_test_0001",
+    "app_id": "cli_test_app_0001"
+  },
+  "event": {
+    "message": {
+      "chat_id": "oc_test_chat_0001",
+      "chat_type": "p2p",
+      "content": "{\"text\":\"知识库怎么搜接口？\"}",
+      "create_time": "1700000001000",
+      "message_id": "om_test_message_0001",
+      "message_type": "text",
+      "update_time": "1700000001000"
+    },
+    "sender": {
+      "is_agent": false,
+      "sender_id": {
+        "open_id": "ou_test_user_0001",
+        "union_id": "on_test_user_0001",
+        "user_id": null
+      },
+      "sender_type": "user",
+      "tenant_key": "tenant_test_0001"
+    }
+  }
+}

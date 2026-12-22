@@ -1,0 +1,15 @@
+.git
+.venv
+.env
+.env.*
+var
+docs
+tests
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+frontend/node_modules
+frontend/.vite
+src/canon/web/static/dist
+deploy/deploy.env
+compose.yaml

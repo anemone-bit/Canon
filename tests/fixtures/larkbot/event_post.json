@@ -1,0 +1,32 @@
+{
+  "schema": "2.0",
+  "header": {
+    "event_id": "00000000000000000000000000000002",
+    "token": "",
+    "create_time": "1700000002000",
+    "event_type": "im.message.receive_v1",
+    "tenant_key": "tenant_test_0001",
+    "app_id": "cli_test_app_0001"
+  },
+  "event": {
+    "message": {
+      "chat_id": "oc_test_chat_0001",
+      "chat_type": "p2p",
+      "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"怎么查\",\"style\":[\"bold\"]}],[],[{\"tag\":\"code_block\",\"language\":\"PLAIN_TEXT\",\"text\":\"SELECT 1;\\n\"}]],\"content_v2\":[[{\"tag\":\"text\",\"text\":\"怎么查\",\"style\":[\"bold\"]}],[],[{\"tag\":\"code_block\",\"language\":\"PLAIN_TEXT\",\"text\":\"SELECT 1;\\n\"}]]}",
+      "create_time": "1700000002000",
+      "message_id": "om_test_message_0002",
+      "message_type": "post",
+      "update_time": "1700000002000"
+    },
+    "sender": {
+      "is_agent": false,
+      "sender_id": {
+        "open_id": "ou_test_user_0001",
+        "union_id": "on_test_user_0001",
+        "user_id": null
+      },
+      "sender_type": "user",
+      "tenant_key": "tenant_test_0001"
+    }
+  }
+}

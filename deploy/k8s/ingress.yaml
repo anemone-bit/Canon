@@ -1,0 +1,31 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: canon
+  namespace: @NAMESPACE@
+  labels:
+    app: canon
+  annotations:
+    # 问答是流式输出：关响应缓冲；git 推送几十 MB：请求体不限、关请求缓冲；长连接给足超时
+    nginx.ingress.kubernetes.io/proxy-body-size: "0"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+spec:
+  ingressClassName: @INGRESS_CLASS@
+  tls:  # if:TLS_SECRET
+    - hosts:  # if:TLS_SECRET
+        - @HOST@  # if:TLS_SECRET
+      secretName: @TLS_SECRET@  # if:TLS_SECRET
+  rules:
+    - host: @HOST@
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: canon
+                port:
+                  name: http

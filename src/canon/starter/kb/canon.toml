@@ -1,0 +1,62 @@
+# 知识库规范。整个文件都是可选的：删掉它，任意目录结构的 markdown 一样能索引、检索、阅读。
+# 改完提交即生效（重建一次索引）。写错了不会生效，原因在「库健康」和 `canon index` 的输出里。
+version = 1
+name = "我的知识库"
+
+# 全库新文档都必填的 frontmatter 字段（README、00- 开头的、库根的说明文档不受限）
+required = ["updated"]
+
+# 受保护目录：照常索引，谁能看由角色决定；但站内与 AI 都不能往里写，别的文档也不许引用
+protected = []
+
+# 不属于知识库的路径：不索引、不可写
+ignore = []
+
+# ── 分区 ──────────────────────────────────────────────
+# 一个分区 = 一个目录。没声明的目录照样能用，顶层目录名就是分区名。
+# kind：doc 普通文档 / api 接口契约 / table 库表结构 / service 服务档案
+
+[[section]]
+path = "guides"
+label = "指南"
+
+[[section]]
+path = "apis"
+label = "接口契约"
+kind = "api"
+by_service = true                 # 下一级目录名就是服务名：apis/shop/…
+required = ["service", "evidence"]
+
+[[section]]
+path = "tables"
+label = "库表结构"
+kind = "table"
+required = ["db", "evidence"]
+
+[[section]]
+path = "services"
+label = "服务档案"
+kind = "service"
+
+[[section]]
+path = "decisions"
+label = "决策记录"
+
+[[section]]
+path = "notes"
+label = "记录"
+dated = true                      # 文件名允许带日期前缀
+
+# ── 写入规则 ──────────────────────────────────────────
+# error 拦下 / warn 只提示 / off 不查
+[rules]
+unique_filename = "error"         # 文件名全库唯一（[[链接]] 按文件名解析）
+clean_filename = "warn"           # 文件名不带日期、版本号
+frontmatter_fields = "error"      # 必填字段齐全
+links_resolve = "error"           # 新增的链接指得到东西
+no_sensitive = "error"            # 不引用受保护目录
+paired_changes = "warn"           # 提醒同步变更历史与服务档案
+inbound_links = "error"           # 删除、改名时没有别的文档还指着它
+
+[provenance]
+verified = ["源码核实", "verified"]   # evidence 写成这些值，才算「已核实」

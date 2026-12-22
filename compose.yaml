@@ -1,0 +1,19 @@
+# docker compose up -d 之后打开 http://localhost:8080
+services:
+  canon:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    image: canon
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      # 管理员密码、模型、Lark 等都写在 .env 里（见 .env.example）；没有这个文件也能跑
+      - path: .env
+        required: false
+    volumes:
+      - canon-data:/data
+
+volumes:
+  canon-data:

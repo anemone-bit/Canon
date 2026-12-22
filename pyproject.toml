@@ -1,0 +1,71 @@
+[project]
+name = "canon"
+version = "0.1.0"
+description = "人和 AI 共用的 Markdown 知识库：网页阅读与编辑、全文检索、MCP、站内问答"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.13"
+dependencies = [
+    "argon2-cffi>=25.1.0",
+    "cryptography>=44.0.0",
+    "fastapi>=0.141.1",
+    "jieba>=0.42.1",
+    "markdown-it-py>=4.2.0",
+    "mcp>=2.1.1",
+    "mdit-py-plugins>=0.6.1",
+    "python-multipart>=0.0.32",
+    "pyyaml>=6.0.3",
+    "uvicorn[standard]>=0.52.4",
+    "websockets>=15.0",
+]
+
+# 站内问答的两个 SDK 是可选的：没配模型也是完整可用的知识库，不必多背两棵依赖树。
+# 装法：uv sync --extra llm
+[project.optional-dependencies]
+llm = [
+    "openai>=2.9.0",
+    "anthropic>=0.75.0",
+]
+
+[project.scripts]
+canon = "canon.cli:main"
+
+[dependency-groups]
+dev = [
+    # 跑测试要这两个（适配器用录好的片段测，不打真网络）
+    "anthropic>=0.75.0",
+    "openai>=2.9.0",
+    "httpx>=0.28.1",
+    "pytest>=8.0",
+    "pytest-asyncio>=1.4.0",
+    # 并行跑测试：串行一遍要十几分钟，-n auto 几分钟（部署前检查用它）
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.17.4",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/canon"]
+# 前端构建产物随包分发——部署机不装 Node。
+artifacts = ["src/canon/web/static/dist/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::SyntaxWarning:jieba.*"]
+
+[tool.ruff]
+target-version = "py313"
+# 前端构建产物在包里，不是我们写的 Python
+extend-exclude = ["src/canon/web/static"]
+
+[tool.ruff.lint]
+# 先只开两组，都是「多半是真问题」的：F（pyflakes：未定义的名字、没用到的 import / 变量）、
+# B（bugbear：常见坑）。风格类的规则没开——仓库里没有统一过格式，开了全是噪音。
+select = ["F", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI 的写法：默认值里就该调它
+extend-immutable-calls = ["fastapi.Body"]

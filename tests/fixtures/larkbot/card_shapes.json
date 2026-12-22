@@ -1,0 +1,258 @@
+{
+  "_说明": "任务 2 在飞书测试应用上实测通过的四张 JSON 2.0 卡片（探针 --card 原样发出的结构）。任务 9、14 的卡片结构照它写。tested.lark 为 null = Lark 国际版还没补测；补测时哪张在 Lark 上不行，就改成两边都能用的结构（线上是 Lark），不为两边各写一套。placeholder 是先发的那版，answer 是 2 秒后用 PATCH 原地换上的那版；2.0 卡不写 config.update_multi 也能原地更新。form 的提交回调里 action.form_value = {输入组件的 name: 值}；one_line 是卡片回调回执里 card.type=raw 换上的那张。卡片回调与消息走同一种数据帧：帧头 type=event，payload 是 2.0 结构，header.event_type=card.action.trigger；回调的 header.create_time 是微秒（16 位），消息事件是毫秒。原地更新的时限没实测（官方文档：14 天内）。",
+  "placeholder": {
+    "tested": {
+      "feishu": "2026-12-10",
+      "lark": null
+    },
+    "via": "send",
+    "card": {
+      "schema": "2.0",
+      "header": {
+        "title": {
+          "tag": "plain_text",
+          "content": "探针：回答卡"
+        },
+        "template": "blue"
+      },
+      "body": {
+        "elements": [
+          {
+            "tag": "markdown",
+            "content": "第一版正文\n\n**出处**：[退款审核流程](https://example.com/doc/%E9%80%80%E6%AC%BE%E5%AE%A1%E6%A0%B8#流程)"
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                  {
+                    "tag": "button",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "新会话"
+                    },
+                    "type": "default",
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "a": "new"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                  {
+                    "tag": "button",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "报告缺陷"
+                    },
+                    "type": "default",
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "a": "report"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "answer": {
+    "tested": {
+      "feishu": "2026-12-10",
+      "lark": null
+    },
+    "via": "update_card",
+    "card": {
+      "schema": "2.0",
+      "header": {
+        "title": {
+          "tag": "plain_text",
+          "content": "探针：回答卡"
+        },
+        "template": "blue"
+      },
+      "body": {
+        "elements": [
+          {
+            "tag": "markdown",
+            "content": "第二版正文：2 秒后原地换的\n\n**出处**：[退款审核流程](https://example.com/doc/%E9%80%80%E6%AC%BE%E5%AE%A1%E6%A0%B8#流程)"
+          },
+          {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "columns": [
+              {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                  {
+                    "tag": "button",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "新会话"
+                    },
+                    "type": "default",
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "a": "new"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                  {
+                    "tag": "button",
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "报告缺陷"
+                    },
+                    "type": "default",
+                    "behaviors": [
+                      {
+                        "type": "callback",
+                        "value": {
+                          "a": "report"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "form": {
+    "tested": {
+      "feishu": "2026-12-10",
+      "lark": null
+    },
+    "via": "reply",
+    "card": {
+      "schema": "2.0",
+      "config": {
+        "update_multi": true
+      },
+      "header": {
+        "title": {
+          "tag": "plain_text",
+          "content": "探针：报告缺陷"
+        },
+        "template": "orange"
+      },
+      "body": {
+        "elements": [
+          {
+            "tag": "form",
+            "name": "report_form",
+            "elements": [
+              {
+                "tag": "select_static",
+                "name": "kind",
+                "placeholder": {
+                  "tag": "plain_text",
+                  "content": "哪里不对"
+                },
+                "options": [
+                  {
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "答错了"
+                    },
+                    "value": "wrong"
+                  },
+                  {
+                    "text": {
+                      "tag": "plain_text",
+                      "content": "库里没有"
+                    },
+                    "value": "missing"
+                  }
+                ]
+              },
+              {
+                "tag": "input",
+                "name": "detail",
+                "input_type": "multiline_text",
+                "rows": 4,
+                "max_length": 1000,
+                "default_value": "这是默认填好的一段话，可以改",
+                "placeholder": {
+                  "tag": "plain_text",
+                  "content": "补充说明"
+                }
+              },
+              {
+                "tag": "button",
+                "name": "submit",
+                "text": {
+                  "tag": "plain_text",
+                  "content": "提交"
+                },
+                "type": "primary",
+                "form_action_type": "submit",
+                "behaviors": [
+                  {
+                    "type": "callback",
+                    "value": {
+                      "a": "report_submit"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "one_line": {
+    "tested": {
+      "feishu": "2026-12-10",
+      "lark": null
+    },
+    "via": "回调回执 data.card（type=raw）",
+    "card": {
+      "schema": "2.0",
+      "config": {
+        "update_multi": true
+      },
+      "body": {
+        "elements": [
+          {
+            "tag": "markdown",
+            "content": "探针：已收到，这张卡是回执里换上的"
+          }
+        ]
+      }
+    }
+  }
+}

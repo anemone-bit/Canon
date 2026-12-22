@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: canon-data
+  namespace: @NAMESPACE@
+  labels:
+    app: canon
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: @STORAGE_CLASS@  # if:STORAGE_CLASS
+  resources:
+    requests:
+      storage: @PVC_SIZE@

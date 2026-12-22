@@ -1,0 +1,12 @@
+.venv/
+.env
+var/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+frontend/node_modules/
+frontend/.vite/
+.playwright-mcp/
+src/canon/web/static/dist/
+deploy/deploy.env

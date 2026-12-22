@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: canon
+  namespace: @NAMESPACE@
+  labels:
+    app: canon
+spec:
+  # 单副本 + Recreate：卷是 RWO，写回也只能有一个进程在做
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: canon
+  template:
+    metadata:
+      labels:
+        app: canon
+      annotations:
+        # 配置、模型密钥或 Lark 密钥变了，这个值跟着变，pod 才会重建
+        # （手工加进 Secret、不是经 deploy.env 写进去的键不算在内：改完要自己 Redeploy / rollout restart）
+        canon/config-hash: "@CONFIG_HASH@"
+    spec:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        runAsNonRoot: true
+      imagePullSecrets:  # if:IMAGE_PULL_SECRET
+        - name: @IMAGE_PULL_SECRET@  # if:IMAGE_PULL_SECRET
+      containers:
+        - name: canon
+          image: @IMAGE_REF@
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: canon-config
+            # 密钥都在这个 Secret 里：模型的 CANON_LLM_* 与 Lark 通知的 CANON_LARK_*，
+            # 都由 deploy.sh 按 deploy.env 的 LLM_* / LARK_* 生成
+            - secretRef:
+                name: canon-llm
+                optional: true
+            # 主密钥 CANON_SECRET_KEY：后台「系统设置」里存的密钥靠它加密。单独一个 Secret，
+            # deploy.sh 不存在才建、从不覆盖也不删；没有它时后台只能改「通知选项」「其它」
+            - secretRef:
+                name: canon-key
+                optional: true
+          startupProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+          # requests 与 limits 的 cpu、memory 都写全：有的集群策略缺一项就拒收
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: canon-data

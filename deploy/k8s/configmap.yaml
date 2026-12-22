@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: canon-config
+  namespace: @NAMESPACE@
+  labels:
+    app: canon
+data:
+  CANON_KB_ROOT: /data/kb
+  CANON_DB_PATH: /data/var/index.db
+  CANON_BARE_REPO: /data/kb.git
+  CANON_BACKUP_DIR: /data/var/backup
+  CANON_ALLOWED_HOSTS: "@HOST@"
+  CANON_PUBLIC_URL: "@PUBLIC_URL@"
+  CANON_WRITEBACK_ENABLED: "@WRITEBACK_ENABLED@"  # if:WRITEBACK_ENABLED
+  CANON_STARTER: "@STARTER@"  # if:STARTER
+  CANON_LARK_BOTS_ENABLED: "@LARK_BOTS_ENABLED@"  # Lark / 飞书机器人问答的总开关；后台「系统设置」存过之后以后台为准
+  CANON_TRIAGE_ENABLED: "@TRIAGE_ENABLED@"
+  FORWARDED_ALLOW_IPS: "*"
+  TZ: Asia/Shanghai
+  # ── Lark 通知（可选；deploy.env 里的写法见 deploy/deploy.env.example）──
+  # 密钥类（通知机器人的 webhook 地址与签名密钥）不要写在这里——ConfigMap 是明文，它们由 deploy.sh 写进 Secret canon-llm。
+  # 下面这项不是密钥，由 deploy.env 的 NOTIFY_DIGEST_AT 渲染；没写就不出现，应用用默认值：
+  CANON_NOTIFY_DIGEST_AT: "@NOTIFY_DIGEST_AT@"  # ifset:NOTIFY_DIGEST_AT
+  # （摘要时刻写成空串 = 关；和「不出现」不同，不出现是默认的 09:30，所以这一项按「有没有写」而不是「是不是空」来渲染）
+  # HTTPS_PROXY: "http://<代理主机>:<端口>"          # 集群出不了公网、要走代理时才加；带账号密码的放 Secret
+  # NO_PROXY: "<不走代理的主机，逗号分隔>"           # 比如内网的模型端点

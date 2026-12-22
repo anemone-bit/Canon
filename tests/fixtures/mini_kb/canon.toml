@@ -1,0 +1,62 @@
+# 测试用的规范：一个研发团队常见的目录结构，每种能力都用上
+version = 1
+name = "mini kb"
+required = ["updated"]
+protected = ["sensitive"]
+ignore = ["user", "USER.md"]
+
+[[section]]
+path = "business_documentation"
+label = "业务文档"
+tier = "L0"
+
+[[section]]
+path = "requirements"
+label = "需求"
+tier = "L2"
+required = ["status"]
+
+[[section]]
+path = "program/apis"
+label = "接口契约"
+kind = "api"
+tier = "L1"
+by_service = true
+required = ["service", "controller", "evidence"]
+
+[[section]]
+path = "program/databases"
+label = "库表结构"
+kind = "table"
+tier = "L1"
+required = ["db", "service", "repo_env", "baseline_date", "evidence"]
+
+[[section]]
+path = "program/pages"
+label = "界面地图"
+tier = "L1"
+
+[[section]]
+path = "llm"
+label = "机器维护层"
+tier = "L1"
+
+[[section]]
+path = "llm/services"
+label = "服务档案"
+kind = "service"
+tier = "L1"
+
+[[section]]
+path = "investigation_reports"
+label = "调查报告"
+tier = "L2"
+dated = true
+
+[[section]]
+path = "sensitive"
+label = "敏感"
+tier = "L3"
+
+[rules]
+clean_filename = "error"
