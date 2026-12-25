@@ -3,7 +3,7 @@
  * 一份提案的详情：编号、动作、状态、落点、理由、依据、审核意见、闸门、改动。
  * 审核台右栏（ProposalReview 在下面加审核键）与我的贡献右栏（MyProposalDetail，只读）共用。
  *
- * 「已通过，但没落成盘」「审核意见」两句沿用原审核台（ProposalsView）的原话。闸门报告提案这边是平铺的一串，
+ * 「已通过，但还没完成」后面接原因。闸门报告提案这边是平铺的一串，
  * 用 gateReportOf 包成一组交给 GateReport。
  */
 import { computed } from 'vue'
@@ -36,7 +36,7 @@ const gates = computed(() => gateReportOf(props.p.gate_report))
       </p>
     </header>
 
-    <p v-if="p.publish_error" class="notice notice-warn">已通过，但没落成盘：{{ p.publish_error }}</p>
+    <p v-if="p.publish_error" class="notice notice-warn">已通过，但还没完成：{{ p.publish_error }}</p>
     <p v-if="p.rewrite_links" class="notice">改名时一起改写指向它的链接（同一个 commit）。</p>
 
     <div class="field">

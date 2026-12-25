@@ -3,6 +3,7 @@ import sqlite3
 import pytest
 
 from canon.core.db import (
+    META_UNREAD,
     SCHEMA_VERSION,
     connect,
     get_meta,
@@ -138,6 +139,7 @@ def test_schema_upgrade_drops_derived_tables_but_keeps_identity(tmp_path):
 
     record(c, actor="henry", action="export", detail={"n": 1})
     set_meta(c, "commit_sha", "abc")
+    set_meta(c, META_UNREAD, '["a.md"]')
     set_meta(c, "schema_version", "0")  # 假装是旧库
     c.close()
 
@@ -145,6 +147,7 @@ def test_schema_upgrade_drops_derived_tables_but_keeps_identity(tmp_path):
     init_schema(c)
     assert c.execute("SELECT count(*) FROM doc").fetchone()[0] == 0, "派生表被丢掉"
     assert get_meta(c, "commit_sha") is None, "索引 commit 也要清，否则会以为已是最新"
+    assert get_meta(c, META_UNREAD) is None
     assert c.execute("SELECT count(*) FROM user").fetchone()[0] == 1, "账号必须留着"
     assert c.execute("SELECT count(*) FROM audit").fetchone()[0] == 1, "审计必须留着"
     assert c.execute("SELECT count(*) FROM role_scope").fetchone()[0] > 0

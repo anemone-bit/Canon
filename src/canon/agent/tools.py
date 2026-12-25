@@ -43,7 +43,7 @@ from canon.query.docs import (
 )
 from canon.query.graph import related as _related
 from canon.query.search import Fts5SearchBackend
-from canon.query.services import docs_for_service, public_services
+from canon.query.services import docs_for_service, public_services, service_doc_counts
 from canon.skills import card as skill_card
 from canon.skills import prompt as skill_prompt
 from canon.skills import store as skill_store
@@ -158,6 +158,12 @@ def search_kb(
         "正文用 get_doc(basename, section=…) 按小节取，别整篇灌。"
         "bytes 就是整篇多大；不确定该取哪节就 search_kb(..., outline=True) 连目录一起拿。"
     )
+    more = outcome.total > len(hits)
+    if more:
+        hint = (
+            f"共 {outcome.total} 篇命中，这里只列了最相关的 {len(hits)} 篇；"
+            f"要缩小范围就加词或带 service / zone，要看更多就调大 limit。{hint}"
+        )
     # 降级要说出来——模型也需要知道自己拿到的不是全词精确命中。
     if outcome.match == "subset":
         hint = (
@@ -181,6 +187,8 @@ def search_kb(
         "results": results,
         "hint": hint,
     }
+    if more:
+        out["total"] = outcome.total
     if outcome.expanded:
         out["expanded"] = [e.as_dict() for e in outcome.expanded]
         out["synonym_count"] = outcome.synonym_count
@@ -400,17 +408,36 @@ def _raw_doc(
 
 
 # ── 3. 服务事实：优先给服务档案（kind = service） ──────────────────────────
+def _counts_by_service(conn: sqlite3.Connection, viewer: Viewer, table: str) -> dict[str, int]:
+    """服务名 → 看得见的接口（``api_route``）或库表（``db_table``）有几个。在库里数，不拿 find_api / find_table
+    的清单数：那两个最多列 ``MAX_LIMIT`` 条，多出来的会被数没。"""
+    scope = _visible_docs_clause(conn, viewer)
+    if scope is None:
+        return {}
+    clause, params = scope
+    rows = conn.execute(
+        f"SELECT x.service, count(*) AS n FROM {table} x JOIN doc d ON d.id = x.doc "
+        f"WHERE x.service IS NOT NULL AND {clause} GROUP BY x.service",
+        params,
+    ).fetchall()
+    return {r["service"]: r["n"] for r in rows}
+
+
 def get_service_facts(
-    conn: sqlite3.Connection, viewer: Viewer, service: str
+    conn: sqlite3.Connection,
+    viewer: Viewer,
+    service: str,
+    *,
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    outline_budget: int = DEFAULT_OUTLINE_BUDGET,
 ) -> dict[str, Any] | None:
-    found = public_services(conn, service)
+    """服务档案、它的文档与接口 / 库表数。档案超过预算时与 ``get_doc`` 一样：只回大纲，不回正文。"""
+    found = public_services(conn, service, viewer=viewer)
     if not found:
         return None
     row = found[0]
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for m in docs_for_service(conn, service):
-        if not viewer.can_see_dir(m["dir"]):
-            continue
+    for m in docs_for_service(conn, service, viewer=viewer):
         grouped.setdefault(m["zone"], []).append(
             {"basename": m["basename"], "title": m["title"], "path": m["path"]}
         )
@@ -418,19 +445,29 @@ def get_service_facts(
     if row["profile"]:
         doc = _get_doc(conn, viewer=viewer, basename=row["profile"])
         if doc is not None:
-            profile = {
-                "basename": doc.basename,
-                "body": doc.body,
-                "provenance": doc.provenance.as_dict(),
-            }
+            profile = {"basename": doc.basename}
+            size = _utf8(doc.body)
+            if size > max_body_bytes:
+                profile |= {
+                    "bytes": size,
+                    "body_omitted": True,
+                    "outline": build_outline(doc.body, budget=outline_budget),
+                    "hint": (
+                        f"档案 {size} 字节，超过 {max_body_bytes} 字节的上限，没回正文。"
+                        f"按 outline 里的 heading 用 get_doc({doc.basename!r}, section=…) 取。"
+                    ),
+                }
+            else:
+                profile["body"] = doc.body
+            profile["provenance"] = doc.provenance.as_dict()
     return {
         "name": row["name"],
         "domain": row["domain"],
         "external": bool(row["external"]),
         "profile": profile,
         "docs_by_zone": grouped,
-        "route_count": len(find_api(conn, viewer, service=service, limit=MAX_LIMIT)),
-        "table_count": len(find_table(conn, viewer, service=service, limit=MAX_LIMIT)),
+        "route_count": _counts_by_service(conn, viewer, "api_route").get(service, 0),
+        "table_count": _counts_by_service(conn, viewer, "db_table").get(service, 0),
     }
 
 
@@ -569,20 +606,20 @@ def list_related(
 
 
 def list_services(conn: sqlite3.Connection, viewer: Viewer) -> list[dict[str, Any]]:
-    out = []
-    for r in public_services(conn):
-        docs = [m for m in docs_for_service(conn, r["name"]) if viewer.can_see_dir(m["dir"])]
-        out.append(
-            {
-                "name": r["name"],
-                "domain": r["domain"],
-                "external": bool(r["external"]),
-                "docs": len(docs),
-                "routes": len(find_api(conn, viewer, service=r["name"], limit=MAX_LIMIT)),
-                "tables": len(find_table(conn, viewer, service=r["name"], limit=MAX_LIMIT)),
-            }
-        )
-    return out
+    docs = service_doc_counts(conn, viewer=viewer)
+    routes = _counts_by_service(conn, viewer, "api_route")
+    tables = _counts_by_service(conn, viewer, "db_table")
+    return [
+        {
+            "name": r["name"],
+            "domain": r["domain"],
+            "external": bool(r["external"]),
+            "docs": docs.get(r["name"], 0),
+            "routes": routes.get(r["name"], 0),
+            "tables": tables.get(r["name"], 0),
+        }
+        for r in public_services(conn, viewer=viewer)
+    ]
 
 
 def get_index(conn: sqlite3.Connection, viewer: Viewer) -> dict[str, Any]:
@@ -590,7 +627,7 @@ def get_index(conn: sqlite3.Connection, viewer: Viewer) -> dict[str, Any]:
     return {
         "docs": sum(n for _, n in counts),
         "zones": [{"zone": z, "count": n} for z, n in counts],
-        "services": len(public_services(conn)),
+        "services": len(public_services(conn, viewer=viewer)),
         "commit_sha": get_meta(conn, "commit_sha"),
         "indexed_at": get_meta(conn, "indexed_at"),
         "viewer": {"user_id": viewer.user_id, "roles": list(viewer.roles)},
@@ -1163,12 +1200,13 @@ _DISPATCH = {
     "skill_package": skill_package,
 }
 
-# 这两个吃上下文预算。预算由**运维配的 Settings** 说了算，请求体说了不算——
+# 这几个吃上下文预算。预算由**运维配的 Settings** 说了算，请求体说了不算——
 # REST 镜像把请求体整个摊成 kwargs，不先抹掉的话谁都能自己把上限调到无穷大，
 # 这条闸门就白设了。get_doc 的 kb_root 同理（raw 从工作副本读原文）：
 # 请求体给一个别的目录，就能让它去读服务器上别处的文件。
 _BUDGETED: dict[str, tuple[str, ...]] = {
     "get_doc": ("max_body_bytes", "outline_budget", "kb_root"),
+    "get_service_facts": ("max_body_bytes", "outline_budget"),
     "search_kb": ("outline_budget",),
 }
 

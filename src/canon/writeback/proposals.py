@@ -16,12 +16,14 @@ import datetime
 import difflib
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Sequence
 
 from canon.core import audit
 from canon.core.audit import now_iso
-from canon.core.db import get_meta
+from canon.core.db import get_meta, rebuild_transaction
 from canon.core.scopes import ROOT, dir_for_path
 from canon.core.zones import BadPath, normalize_dir, path_in_zone
 from canon.identity.access import Viewer
@@ -304,7 +306,7 @@ def submit(
         if not (target_basename or "").strip():
             raise Rejected("要改哪一篇？给出 basename")
         row = conn.execute(
-            "SELECT zone, dir, content_sha FROM doc WHERE basename = ? AND visibility = 'public'",
+            "SELECT path, zone, dir, content_sha FROM doc WHERE basename = ? AND visibility = 'public'",
             (target_basename,),
         ).fetchone()
         if row is None or not viewer.can_see_dir(row["dir"]):
@@ -318,7 +320,7 @@ def submit(
             # 不给新落点就当成「原地改名」，不给新名字就当成「纯搬目录」。
             target_zone = target_zone or zone
             if target_filename is None:
-                target_filename = f"{target_basename}.md"
+                target_filename = row["path"].rsplit("/", 1)[-1]
             target_zone, target_dir, target_filename = _check_landing(
                 conn, viewer, target_zone, target_dir, target_filename
             )
@@ -349,39 +351,40 @@ def submit(
         raise refusals.tag(Rejected("；".join(r.message for r in unoverridable), report), "rejected")
 
     stamp = now_iso(now)
-    cur = conn.execute(
-        "INSERT INTO proposal (created_at, updated_at, author, author_kind, agent_name, kind, "
-        "target_basename, target_zone, target_dir, target_filename, content, rationale, "
-        "evidence_refs, base_commit, base_version, contribution_id, rewrite_links, status, gate_report) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)",
-        (
-            stamp,
-            stamp,
-            viewer.user_id,
-            author_kind,
-            agent_name,
-            kind,
-            target_basename,
-            target_zone,
-            target_dir,
-            target_filename,
-            content,
-            rationale,
-            json.dumps(evidence, ensure_ascii=False),
-            get_meta(conn, "commit_sha"),
-            base_version,
-            None if contribution_id is None else int(contribution_id),
-            int(bool(rewrite_links)),
-            json.dumps(report, ensure_ascii=False),
-        ),
-    )
-    audit.record(
-        conn,
-        actor=viewer.user_id,
-        action="proposal_submit",
-        detail={"id": cur.lastrowid, "kind": kind, "author_kind": author_kind},
-        now=now,
-    )
+    with rebuild_transaction(conn):  # 一起成或一起不成：收了却报失败，对方会再提一遍
+        cur = conn.execute(
+            "INSERT INTO proposal (created_at, updated_at, author, author_kind, agent_name, kind, "
+            "target_basename, target_zone, target_dir, target_filename, content, rationale, "
+            "evidence_refs, base_commit, base_version, contribution_id, rewrite_links, status, gate_report) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)",
+            (
+                stamp,
+                stamp,
+                viewer.user_id,
+                author_kind,
+                agent_name,
+                kind,
+                target_basename,
+                target_zone,
+                target_dir,
+                target_filename,
+                content,
+                rationale,
+                json.dumps(evidence, ensure_ascii=False),
+                get_meta(conn, "commit_sha"),
+                base_version,
+                None if contribution_id is None else int(contribution_id),
+                int(bool(rewrite_links)),
+                json.dumps(report, ensure_ascii=False),
+            ),
+        )
+        audit.record(
+            conn,
+            actor=viewer.user_id,
+            action="proposal_submit",
+            detail={"id": cur.lastrowid, "kind": kind, "author_kind": author_kind},
+            now=now,
+        )
     got = get(conn, int(cur.lastrowid))
     assert got is not None
     return got
@@ -537,7 +540,7 @@ def check_initiator(
     if not viewer.write_granted(row["dir"]):
         raise refusals.tag(NotAllowed(NEED_WRITER), "no_write_grant")
     if kind == "move":
-        name = (target_filename or f"{(target_basename or '').strip()}.md").strip()
+        name = (target_filename or row["path"].rsplit("/", 1)[-1]).strip()
         if not name.endswith(".md"):
             name = f"{name}.md"
         try:
@@ -594,6 +597,18 @@ def list_reviewable(conn: sqlite3.Connection, viewer: Viewer, *, limit: int = 10
     return out[: max(1, int(limit))]
 
 
+@contextmanager
+def _deciding(conn: sqlite3.Connection, seen: Proposal) -> Iterator[None]:
+    """审核落笔：审计和状态在一个事务里写。拿到写锁先核对提案还是刚才看到的 ``seen``——两个人差一瞬审同一条时，
+    后到的不许盖掉已经落库的结果。"""
+    with rebuild_transaction(conn):
+        now = get(conn, seen.id)
+        if now is None or (now.status, now.commit_sha) != (seen.status, seen.commit_sha):
+            what = f"现在是 {now.status}" if now else "已经不在了"
+            raise refusals.tag(ValueError(f"这条提案刚刚被别人处理过，{what}，刷新后再看"), "wrong_status")
+        yield
+
+
 def approve(
     conn: sqlite3.Connection,
     viewer: Viewer,
@@ -627,20 +642,21 @@ def approve(
                 ValueError(f"审核人也要能写全部要改写的反链。{linkrewrite.blocked_message(viewer, blocked)}"),
                 "links_blocked",
             )
-    audit.record(
-        conn,
-        actor=viewer.user_id or "?",
-        action="proposal_approve",
-        detail={"id": proposal_id, "note": note},
-    )
-    return _set_status(
-        conn,
-        proposal_id,
-        "approved_pending_push",
-        reviewer=viewer.user_id,
-        note=note,
-        change_type=change_type,
-    )
+    with _deciding(conn, current):
+        audit.record(
+            conn,
+            actor=viewer.user_id or "?",
+            action="proposal_approve",
+            detail={"id": proposal_id, "note": note},
+        )
+        return _set_status(
+            conn,
+            proposal_id,
+            "approved_pending_push",
+            reviewer=viewer.user_id,
+            note=note,
+            change_type=change_type,
+        )
 
 
 def reject(conn: sqlite3.Connection, viewer: Viewer, proposal_id: int, note: str) -> Proposal:
@@ -657,13 +673,14 @@ def reject(conn: sqlite3.Connection, viewer: Viewer, proposal_id: int, note: str
     if current.status == "approved_pending_push" and current.commit_sha:
         # 已经 commit 在线上副本里、等着重推——拒绝撤不掉它，worker 照样推上去，记录却成了「已拒绝」
         raise refusals.tag(ValueError(COMMITTED_CANNOT_REJECT), "committed_cannot_reject")
-    audit.record(
-        conn,
-        actor=viewer.user_id or "?",
-        action="proposal_reject",
-        detail={"id": proposal_id, "note": note},
-    )
-    return _set_status(conn, proposal_id, "rejected", reviewer=viewer.user_id, note=note)
+    with _deciding(conn, current):
+        audit.record(
+            conn,
+            actor=viewer.user_id or "?",
+            action="proposal_reject",
+            detail={"id": proposal_id, "note": note},
+        )
+        return _set_status(conn, proposal_id, "rejected", reviewer=viewer.user_id, note=note)
 
 
 #: 这三个只会从「已通过待推送」转出去／在它上面记一笔（见 publish.py 的全部调用点）；
@@ -732,18 +749,24 @@ def _current_path(conn: sqlite3.Connection, basename: str | None) -> str | None:
     return None if row is None else row["path"]
 
 
-def diff_for(conn: sqlite3.Connection, proposal: Proposal) -> str:
+def diff_for(conn: sqlite3.Connection, viewer: Viewer, proposal: Proposal) -> str:
     """服务端按 base 现算 diff——不接受客户端算好的 diff，那样错了没人知道。
 
     四种提案各有各的样子：edit 是两版对比，create 是全新增，delete 是全删除，
-    move 只出一个 rename 头（内容没动，摆一屏没变的行只会淹掉真正的信息）。
+    move 只出一个 rename 头（内容没动，摆一屏没变的行只会淹掉真正的信息），换了目录要重算的
+    相对链接接在后面——那是正文，看不到源目录的人（只管目标目录的审核人）只给 rename 头。
     """
     old_path = _current_path(conn, proposal.target_basename)
     if proposal.kind == "move":
         new_path = proposal._safe_target_path() or "(落点未定)"
         if old_path == new_path:
             return f"（路径没变：{old_path}）\n"
-        return f"rename from {old_path}\nrename to {new_path}\n"
+        header = f"rename from {old_path}\nrename to {new_path}\n"
+        if old_path is None or proposal._safe_target_path() is None or not viewer.can_see_dir(dir_for_path(old_path)):
+            return header
+        from canon.writeback import linkrewrite  # 同 _move_with_rewrites
+
+        return header + linkrewrite.moved_diff(conn, proposal.target_basename or "", old_path=old_path, new_path=new_path)
 
     before = current_text(conn, proposal.target_basename) if proposal.kind != "create" else ""
     after = "" if proposal.kind == "delete" else (proposal.content or "")

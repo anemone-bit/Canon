@@ -1,6 +1,7 @@
 """提案落库（迁上落库引擎后）：冲突按版本判、署名行、push 失败不丢。"""
 
 import dataclasses
+import json
 
 import pytest
 
@@ -11,7 +12,7 @@ from canon.identity.access import viewer_for
 from canon.identity.users import create_user
 from canon.indexing.gitsync import GitError, head_sha
 from canon.indexing.indexer import Indexer
-from canon.writeback import engine, readiness, refusals
+from canon.writeback import engine, proposals, readiness, refusals
 from canon.writeback import publish as publish_mod
 from canon.writeback.proposals import Rejected, approve, get, mark_conflict, mark_merged, reject, submit
 from canon.writeback.publish import (
@@ -47,7 +48,7 @@ def kb(wb):
     return wb
 
 
-def _approved(conn, **kw):
+def _pending(conn, **kw):
     args = dict(
         kind="create",
         target_zone="program/apis",
@@ -57,8 +58,11 @@ def _approved(conn, **kw):
         evidence_refs=EVID,
     )
     args.update(kw)
-    p = submit(conn, DEV, **args)
-    return approve(conn, ADMIN, p.id, "看过了")
+    return submit(conn, DEV, **args)
+
+
+def _approved(conn, **kw):
+    return approve(conn, ADMIN, _pending(conn, **kw).id, "看过了")
 
 
 def _approved_kind(conn, **kw):
@@ -421,6 +425,26 @@ def test_retry_push_on_a_committed_but_untracked_proposal_does_not_re_land(kb, m
     assert len(hits) == 1, f"不许重新落一次，应当只有一个带这个 Proposal 署名的提交，实际：{hits}"
 
 
+def test_retry_push_does_not_mistake_an_older_commit_with_the_same_number_for_its_own(kb):
+    """换了索引库，提案编号从头来过：历史里同号、又动过同一篇的旧提交，不是这一条落的，重推要真的落一次。"""
+    old = publish(kb.conn, kb.settings, _edit_db(kb.conn), ADMIN)
+    kb.conn.execute("DELETE FROM proposal")
+    kb.conn.execute("DELETE FROM sqlite_sequence WHERE name = 'proposal'")
+    p = _approved_kind(
+        kb.conn,
+        kind="edit",
+        target_basename="crm-库表结构",
+        content=DB_BODY + "\n又补一句。\n",
+        rationale="再补一句",
+        evidence_refs=EVID,
+    )
+    assert p.id == 1 and not p.commit_sha, "编号要真的撞上"
+
+    sha = retry_push(kb.conn, kb.settings, p, ADMIN)
+    assert sha != old and "又补一句" in (kb.repo / DB).read_text(encoding="utf-8")
+    assert (get(kb.conn, p.id).status, _remote(kb)) == ("merged", sha)
+
+
 def test_retry_push_when_the_trailer_lookup_itself_fails_does_not_clear_or_re_land(kb, monkeypatch):
     """已经 commit 过、正在确认有没有推上去那一步，按署名查历史的时候 git 本身出错——
     「问不出来」不是「没有」：不能 clear_commit，更不能趁机重新落一次，必须是 PushFailed
@@ -468,6 +492,55 @@ def test_concurrent_mark_conflict_cannot_unmerge_an_already_merged_proposal(kb):
     got = get(kb.conn, p.id)
     assert got.status == "merged"
     assert got.commit_sha == "deadbeefdeadbeef"
+
+
+def _meanwhile(monkeypatch, act):
+    """在一次审核读完状态、还没落笔的那一刻，让另一个人先办完 ``act``。"""
+    real = proposals._require_writable
+
+    def interleave(viewer):
+        monkeypatch.setattr(proposals, "_require_writable", real)
+        act()
+        real(viewer)
+
+    monkeypatch.setattr(proposals, "_require_writable", interleave)
+
+
+def _reviews(kb, pid):
+    return [r["action"] for r in recent(kb.conn) if r["action"] in ("proposal_approve", "proposal_reject")
+            and json.loads(r["detail"])["id"] == pid]
+
+
+def test_a_rejection_a_moment_late_cannot_overwrite_what_already_landed(kb, monkeypatch):
+    """甲点拒绝、乙点批准只差一瞬，乙的先落库了：甲要被告知，不能把记录改成「已拒绝」。"""
+    p = _pending(kb.conn)
+    _meanwhile(monkeypatch, lambda: publish(kb.conn, kb.settings, approve(kb.conn, ADMIN, p.id, "好"), ADMIN))
+    with pytest.raises(ValueError, match="merged") as exc:
+        reject(kb.conn, ADMIN, p.id, "先留着")
+    assert exc.value.kind == "wrong_status"
+    got = get(kb.conn, p.id)
+    assert (got.status, got.review_note) == ("merged", "好")
+    assert _reviews(kb, p.id) == ["proposal_approve"], "没生效的审核不留「已拒绝」的痕迹"
+
+
+def test_a_commit_made_meanwhile_cannot_be_rejected(kb, monkeypatch):
+    """状态还是「待推送」，但内容这一刻已经 commit 了：照样拒绝不了。"""
+    p = _approved(kb.conn)
+    _meanwhile(monkeypatch, lambda: proposals.mark_committed(kb.conn, p.id, "deadbeefdeadbeef"))
+    with pytest.raises(ValueError) as exc:
+        reject(kb.conn, ADMIN, p.id, "先留着")
+    assert exc.value.kind == "wrong_status"
+    assert get(kb.conn, p.id).status == "approved_pending_push"
+
+
+def test_only_one_of_two_simultaneous_approvals_goes_through(kb, monkeypatch):
+    """两个都通过的话会各落一次库。"""
+    p = _pending(kb.conn)
+    _meanwhile(monkeypatch, lambda: approve(kb.conn, ADMIN, p.id, "先到的"))
+    with pytest.raises(ValueError) as exc:
+        approve(kb.conn, ADMIN, p.id, "后到的")
+    assert exc.value.kind == "wrong_status"
+    assert get(kb.conn, p.id).review_note == "先到的" and _reviews(kb, p.id) == ["proposal_approve"]
 
 
 def test_admin_override_still_refuses_the_sensitive_zone(kb):

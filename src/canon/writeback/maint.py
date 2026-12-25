@@ -33,9 +33,8 @@ from canon.writeback.gates import (
     GateContext,
     GateItem,
     GateResult,
+    basename_at,
     gate_frontmatter_fields,
-    gate_links_resolve,
-    gate_no_sensitive,
     path_problem,
     run_gate,
     run_item,
@@ -202,8 +201,6 @@ def status(settings: Any) -> MaintResult:
 
 
 # ── 维护语境的闸门 ────────────────────────────────
-#: 改名又改了内容的那篇，内容闸门按新位置、新内容再判这几道
-_CONTENT_GATES = (gate_frontmatter_fields, gate_links_resolve, gate_no_sensitive)
 MERGE_MESSAGE = "kb: 合并维护期间进来的提交"
 #: 非快进被拒的几种说法（推送被抢先）
 _REJECTED = ("[rejected]", "non-fast-forward", "fetch first")
@@ -287,17 +284,17 @@ def _review(
     viewer = viewer_for(maintainer or _maintainer(root) or "maintenance", ["admin"])
     layout = layout if layout is not None else layout_of(conn)
     items: list[GateItem] = []
-    shadows: list[GateItem] = []
-    views: dict[str, tuple[GateItem, GateItem]] = {}
+    #: 改名又改了内容的那几篇，按新位置、新内容当新建看的样子
+    rewritten: dict[str, GateItem] = {}
     plain: list[FileReport] = []
     for status, path, new_path in changes:
         landing = new_path or path
         if status == "D":
             if _is_md(path):
-                items.append(GateItem("delete", _stem(path), path))
+                items.append(GateItem("delete", basename_at(conn, path), path))
             continue
         if status == "R" and _is_md(path) and not _is_md(new_path):
-            items.append(GateItem("delete", _stem(path), path))  # 改了扩展名：这篇 .md 没了
+            items.append(GateItem("delete", basename_at(conn, path), path))  # 改了扩展名：这篇 .md 没了
         if not _is_md(landing):
             plain.append(_path_only(landing, layout))
             continue
@@ -307,29 +304,23 @@ def _review(
             continue
         old_text = _as_text(_blob(root, old_rev, path)) if status in ("M", "T", "R") else None
         if status == "R" and _is_md(path):
-            items.append(GateItem("move", _stem(path), path, new_path=new_path))
+            items.append(
+                GateItem("move", basename_at(conn, path), path, content=new_text, new_path=new_path, old_text=old_text)
+            )
             if old_text != new_text:
-                # 闸门 7 按新内容数这篇发出的链接（旧路径那行索引已经过时）；内容闸门按新位置判
-                shadows.append(GateItem("edit", _stem(path), path, content=new_text, old_text=old_text))
-                views[landing] = (
-                    # frontmatter 按新位置的必填字段、当新建判：旧位置没要求过的字段不算「既有欠账」
-                    GateItem("create", _stem(landing), landing, content=new_text),
-                    # 新增链接、sensitive 只看这次相对原文加了什么
-                    GateItem("edit", _stem(landing), landing, content=new_text, old_text=old_text),
-                )
+                rewritten[landing] = GateItem("create", _stem(landing), landing, content=new_text)
         elif status in ("A", "C", "R"):
             items.append(GateItem("create", _stem(landing), landing, content=new_text))
         else:
-            items.append(GateItem("edit", _stem(path), path, content=new_text, old_text=old_text))
-    ctx = GateContext(viewer=viewer, items=(*items, *shadows), check_write=False, layout=layout)
+            items.append(GateItem("edit", basename_at(conn, path), path, content=new_text, old_text=old_text))
+    ctx = GateContext(viewer=viewer, items=tuple(items), check_write=False, layout=layout)
     reports: list[FileReport] = []
     for item in items:
         results = list(run_item(conn, item, ctx))
-        view = views.get(item.label)
-        if item.op == "move" and view is not None:
-            as_new, as_edit = view
-            results.append(run_gate(gate_frontmatter_fields, conn, as_new, ctx))
-            results += [run_gate(gate, conn, as_edit, ctx) for gate in _CONTENT_GATES if gate is not gate_frontmatter_fields]
+        if item.op == "move" and item.label in rewritten:
+            # 内容闸门里只有 frontmatter 不看移动。按新位置的必填字段、当新建判：旧位置没要求过的字段
+            # 不算「既有欠账」
+            results.append(run_gate(gate_frontmatter_fields, conn, rewritten[item.label], ctx))
         reports.append(FileReport(item.label, tuple(results)))
     return reports + plain
 
@@ -529,15 +520,15 @@ def publish(conn: sqlite3.Connection, settings: Any, message: str, *, override: 
         head = _git(root, "rev-parse", "HEAD").strip()
     except GitError as exc:
         return _fail(*lines, f"git 出错：{exc}")
-    files = [new or path for _, path, new in net]
-    lines.append(f"已推送 {head[:12]}：{len(files)} 个文件")
-    for path in files[:50]:
-        url = doc_url(settings.public_url, _stem(path)) if settings.public_url and _is_md(path) else ""
-        lines.append(f"  {path}{'  ' + url if url else ''}")
-    audit.record(
+    lines.append(f"已推送 {head[:12]}：{len(net)} 个文件")
+    for status, old, new in net[:50]:
+        path = new or old
+        page = settings.public_url and _is_md(path) and status != "D"  # 删掉的没有页面可开
+        lines.append(f"  {path}  {doc_url(settings.public_url, basename_at(conn, path))}" if page else f"  {path}")
+    audit.record_done(
         conn,
         actor=maintainer,
         action="maintenance_publish",
-        detail={"commit": head, "files": len(files), "merged": merged_any, "overridden": overridden, "retried": attempt == 2},
+        detail={"commit": head, "files": len(net), "merged": merged_any, "overridden": overridden, "retried": attempt == 2},
     )
     return MaintResult(EXIT_OK, lines)

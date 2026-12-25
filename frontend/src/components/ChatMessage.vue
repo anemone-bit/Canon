@@ -40,7 +40,7 @@ const body = computed(() =>
   ),
 )
 
-/** 模型回答是 markdown。渲染在 `lib/markdown.ts`，那里连转义带链接白名单一起做了。 */
+/** 模型回答是 markdown。渲染在 `lib/markdown.ts`，那里连转义带地址白名单一起做了。 */
 const html = computed(() => renderMarkdown(body.value))
 
 /** 还在跑的那个工具。流式过程中把它显出来，别让人对着「思考中…」猜。 */
@@ -168,13 +168,14 @@ function openReport() {
         </details>
       </div>
 
-      <!-- eslint-disable-next-line vue/no-v-html -- 见 lib/markdown.ts：先转义再解析，原始标签活不下来 -->
+      <!-- eslint-disable-next-line vue/no-v-html -- 见 lib/markdown.ts：不认原始标签，拼进属性的值都转义 -->
       <div v-if="body" class="bubble assistant md" :class="{ streaming: message.pending }" v-html="html" />
       <div v-else-if="message.pending" class="bubble assistant thinking">
         {{ running ? `正在查 ${running}…` : '思考中…' }}
       </div>
 
-      <!-- 上下文预算把早期工具结果压成了指针桩，说出来（灰章，不打扰） -->
+      <!-- 少发了、压缩过都要说出来（灰字，不打扰） -->
+      <p v-if="message.trimmed" class="compacted">对话太长，前面的一部分没有发给模型。</p>
       <p v-if="message.compacted" class="compacted">
         已压缩 {{ message.compacted }} 条早期工具结果——需要时模型会重新取。
       </p>

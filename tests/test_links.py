@@ -1,5 +1,12 @@
+from synonym_helpers import doc, make_kb, reindex
+
+from canon.identity.access import viewer_for
 from canon.indexing.indexer import Indexer
 from canon.parse.links import backlinks, build_basename_map, outgoing, resolve_target
+from canon.parse.render import DbResolver, render_document
+from canon.query.docs import find_asset
+
+BOSS = viewer_for(None, ["admin"])
 
 
 def test_mini_kb_link_counts(indexed_mini):
@@ -123,3 +130,42 @@ def test_outgoing_and_backlinks(indexed_mini):
     tgt = conn.execute("SELECT id FROM doc WHERE basename = 'crm-库表结构'").fetchone()["id"]
     assert tgt in {r["target_resolved"] for r in outgoing(conn, src)}
     assert src in {r["src_doc"] for r in backlinks(conn, tgt)}
+
+
+#: 粘贴截图的默认名很容易重：根目录与子目录各一张 image.png，另有一个没有扩展名、恰好叫 image 的附件
+SAME_NAMES = {
+    "README.md": doc("首页", "![架构](image.png) 与 ![[image.png]]"),
+    "guides/a.md": doc("指南", "![步骤](image.png)、![[guides/image.png]]、[脚本](/zz/image)"),
+    "guides/image.png": "guides",
+    "image.png": "root",
+    "zz/image": "script",
+}
+
+
+def test_an_exact_path_beats_a_same_named_file_elsewhere(conn, tmp_path):
+    """写清了路径就认那一张；文件名、去扩展名的文件名只在没有这条路径时才用来找。"""
+    reindex(conn, make_kb(tmp_path, SAME_NAMES))
+    linked = {
+        (r["src"], r["path"])
+        for r in conn.execute(
+            "SELECT s.path AS src, a.path FROM link l JOIN doc s ON s.id = l.src_doc "
+            "JOIN asset a ON a.id = l.target_asset"
+        )
+    }
+    assert linked == {
+        ("README.md", "image.png"), ("guides/a.md", "guides/image.png"), ("guides/a.md", "zz/image")}
+    assert find_asset(conn, "image.png", viewer=BOSS) == "image.png"
+    assert find_asset(conn, "guides/image.png", viewer=BOSS) == "guides/image.png"
+    assert find_asset(conn, "image", viewer=BOSS) == "zz/image", "文件名整个对上的，先于去掉扩展名才对上的"
+    page = render_document(SAME_NAMES["README.md"], DbResolver(conn, BOSS, "README.md"))
+    assert page.count('src="/asset/image.png"') == 2 and "/asset/guides/" not in page
+
+
+def test_a_bare_file_name_still_finds_the_first_match_by_path(conn, tmp_path):
+    """没有这条路径时照旧按名字找；重名取路径排在前面的，``a.b.png`` 去掉扩展名是 ``a.b`` 不是 ``a``。"""
+    reindex(conn, make_kb(tmp_path, {
+        "n.md": doc("甲", "![[pic.png]] ![[pic]] ![[a.b]] ![[y/pic.png]]"),
+        "x/pic.png": "x", "y/pic.png": "y", "x/a.b.png": "z",
+    }))
+    for key, path in {"pic.png": "x/pic.png", "pic": "x/pic.png", "a.b": "x/a.b.png", "a": None, "没有": None}.items():
+        assert find_asset(conn, key, viewer=BOSS) == path, key

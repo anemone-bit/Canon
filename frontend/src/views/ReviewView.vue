@@ -14,12 +14,13 @@
  *）。写回开着但没就绪时，页头给所有人一条原因：采纳、修复、通过都会被后端拒绝。
  */
 import { ArrowLeft, Inbox, ListChecks, TriangleAlert } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, provide, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import AsyncBlock from '../components/AsyncBlock.vue'
 import EmptyState from '../components/EmptyState.vue'
 import UnderlineTabs from '../components/UnderlineTabs.vue'
+import { LIST_CHANGED } from '../components/contrib/listChanged'
 import { ApiError, api } from '../api'
 import { countsOf, writebackBlocked } from '../lib/access'
 import { type QueueRow, actorLabel, proposalStatusBadge, queueRows, when } from '../lib/contributions'
@@ -144,6 +145,7 @@ function onChanged() {
   void reload()
   void loadWb()
 }
+provide(LIST_CHANGED, onChanged)
 </script>
 
 <template>

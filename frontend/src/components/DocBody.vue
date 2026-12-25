@@ -70,19 +70,32 @@ async function renderMermaid() {
     startOnLoad: false,
     securityLevel: 'strict',
     theme: currentScheme() === 'dark' ? 'dark' : 'neutral',
+    // 不关掉的话，写错的图会被它换成一张英文的「Syntax error」炸弹图
+    suppressErrorRendering: true,
   })
   try {
     // 画过的块（带 data-processed）mermaid 自己会跳过
     await mermaid.run({ nodes: Array.from(blocks) })
   } catch {
-    // 图画不出来就把源码留在页面上——比一个空洞诚实。
+    // 哪张没画出来看下面：它把能画的都画完才抛，抛的只是第一张的错。
   }
+  for (const block of blocks) if (!block.querySelector('svg')) showSource(block)
+}
+
+/** 画不出来的图把源码放回来（mermaid 动手前先把块清空了）并说一句——比一个空洞诚实。 */
+function showSource(block: HTMLElement) {
+  block.textContent = block.dataset.source ?? ''
+  const note = document.createElement('p')
+  note.className = 'mermaid-failed'
+  note.textContent = '这张图没画出来，多半是语法有误。下面是它的源码。'
+  block.before(note)
 }
 
 /** 切深浅色（侧栏外观开关，或跟随系统时系统切了）：画好的图换回源码，按新主题重画。 */
 async function redrawMermaid() {
   const drawn = host.value?.querySelectorAll<HTMLElement>('pre.mermaid[data-source]')
   if (!drawn || !drawn.length) return
+  host.value?.querySelectorAll('.mermaid-failed').forEach((note) => note.remove())
   for (const block of drawn) {
     block.removeAttribute('data-processed')
     block.textContent = block.dataset.source ?? ''
@@ -91,13 +104,19 @@ async function redrawMermaid() {
 }
 let stopScheme: (() => void) | null = null
 
+/** 一遍画完再画下一遍：还没画完就切深浅色，两遍抢同一块，会在画好的图上留一句「没画出来」。 */
+let drawing: Promise<void> = Promise.resolve()
+function inTurn(draw: () => Promise<void>): Promise<void> {
+  return (drawing = drawing.then(draw, draw))
+}
+
 async function afterRender() {
   if (host.value) enhanceDocBody(host.value)
-  await renderMermaid()
+  await inTurn(renderMermaid)
 }
 
 onMounted(async () => {
-  stopScheme = onSchemeChange(() => void redrawMermaid())
+  stopScheme = onSchemeChange(() => void inTurn(redrawMermaid))
   await nextTick()
   await afterRender()
 })
@@ -267,6 +286,15 @@ watch(
 .doc-body pre.mermaid {
   text-align: center;
   background: var(--bg-soft);
+}
+.doc-body .mermaid-failed {
+  margin-bottom: 0.4rem;
+  color: var(--fg-dim);
+  font-size: 0.88rem;
+}
+.doc-body .mermaid-failed + pre.mermaid {
+  margin-top: 0;
+  text-align: left;
 }
 
 /* 引用块（文档开头的摘要多半是它）：一块浅色底。 */

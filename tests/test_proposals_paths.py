@@ -155,7 +155,7 @@ def test_delete_content_is_forced_empty(indexed_mini):
 def test_delete_diff_shows_the_whole_file_going_away(indexed_mini):
     conn, _ = indexed_mini
     p = _delete(conn, CLEAN)
-    diff = diff_for(conn, p)
+    diff = diff_for(conn, ADMIN, p)
     assert "+++ /dev/null" in diff
     body = diff.split("@@", 2)[-1]
     assert body.count("\n-") > 1
@@ -213,7 +213,7 @@ def test_move_diff_is_just_a_rename_header(indexed_mini):
     """内容没动，摆一屏没变的行只会淹掉真正的信息。"""
     conn, _ = indexed_mini
     p = _move(conn, CLEAN, target_dir="member")
-    diff = diff_for(conn, p)
+    diff = diff_for(conn, ADMIN, p)
     assert diff.startswith("rename from ")
     assert "rename to program/apis/member/crm-Customer.md" in diff
 

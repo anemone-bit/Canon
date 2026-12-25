@@ -97,7 +97,7 @@ describe('接入球', () => {
     expect(writeText).toHaveBeenCalledTimes(2)
   })
 
-  it('签发失败说签发失败的原因；剪贴板写不进去说剪贴板', async () => {
+  it('签发失败说签发失败的原因，没有可手动复制的东西', async () => {
     useSession().session = session
     quickstartToken.mockRejectedValueOnce(new ApiError(429, 'token 额度用完了'))
     const wrapper = mountIt()
@@ -105,12 +105,55 @@ describe('接入球', () => {
     await wrapper.get('.copybtn').trigger('click')
     await flushPromises()
     expect(wrapper.get('.notice-bad').text()).toBe('token 额度用完了')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+  })
 
+  it('http 站点上没有剪贴板接口：走老办法照样复制成功', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    const copied: string[] = []
+    document.execCommand = vi.fn(() => {
+      copied.push((document.querySelector('body > textarea') as HTMLTextAreaElement).value)
+      return true
+    })
+    useSession().session = session
     quickstartToken.mockResolvedValue({ secret: 'tok-abc', name: '一键接入', rotated: false })
-    writeText.mockRejectedValueOnce(new Error('denied'))
+    const wrapper = mountIt()
+    await wrapper.get('.ball').trigger('click')
     await wrapper.get('.copybtn').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.notice-bad').text()).toBe('浏览器不让写剪贴板。到 /tokens 页手动复制吧。')
+    expect(copied).toEqual([expect.stringContaining('Bearer tok-abc')])
+    expect(wrapper.get('.copybtn').text()).toBe('再复制一次')
+  })
+
+  it('两条路都复制不了：整段提示词摆出来、已经选中，刚签的 token 不丢；再点一次不重签', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    document.execCommand = vi.fn(() => false)
+    useSession().session = session
+    quickstartToken.mockResolvedValue({ secret: 'tok-abc', name: '一键接入', rotated: true })
+    const wrapper = mountIt(true)
+    await wrapper.get('.ball').trigger('click')
+    await wrapper.get('.copybtn').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.get('.notice-bad').text()).toContain('请手动复制')
+    const field = wrapper.get('textarea').element as HTMLTextAreaElement
+    expect(field.readOnly).toBe(true)
+    expect(field.value).toContain('Bearer tok-abc')
+    expect(document.activeElement).toBe(field)
+    expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe(field.value)
+    expect(useToast().items).toEqual([])
+
+    // 收起再打开还在；换个法子能复制了，用的仍是同一枚
+    await wrapper.get('.ball').trigger('click')
+    await wrapper.get('.ball').trigger('click')
+    expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toContain('Bearer tok-abc')
+    document.execCommand = vi.fn(() => true)
+    await wrapper.get('.copybtn').trigger('click')
+    await flushPromises()
+    expect(quickstartToken).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.get('.copybtn').text()).toBe('再复制一次')
+    wrapper.unmount()
   })
 
   it('弹出层里点「token 页」就收起', async () => {

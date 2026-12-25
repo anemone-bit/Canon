@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,7 +16,7 @@ from canon.core.db import connect, get_meta, init_schema
 from canon.core.layout import META_LAYOUT_ERROR
 from canon.identity.access import viewer_for_roles_db
 from canon.indexing.gitsync import GitError
-from canon.indexing.indexer import Indexer
+from canon.indexing.indexer import Indexer, is_current
 from canon.query.export import export_zip
 from canon.query.health import broken_links, missing_frontmatter, stale_docs
 from canon.query.search import Fts5SearchBackend
@@ -45,14 +46,14 @@ def _open(args):
     return appconfig.effective(conn, base), conn
 
 
-def _index(conn, settings) -> str:
-    """全量建一次索引，返回一行结果。规范写错之类不致命的问题一并印出来。"""
+def _index(conn, settings, *, fresh: bool = False) -> str:
+    """全量建一次索引，返回一行结果。规范写错之类不致命的问题一并印出来。``fresh``：没变的文档也重新分词。"""
     from canon.starter import commit_of
     from canon.writeback.lock import kb_write_lock
 
     with kb_write_lock(settings.lock_path):
         sha = commit_of(settings.kb_root)
-        stats = Indexer(conn).full_rebuild(settings.kb_root, commit_sha=sha)
+        stats = Indexer(conn).full_rebuild(settings.kb_root, commit_sha=sha, fresh=fresh)
     for problem in stats.errors:
         print(f"⚠ {problem}", file=sys.stderr)
     return (
@@ -67,8 +68,12 @@ def _first_run(base: Settings, conn) -> tuple[Settings, list[str]]:
 
     lines = starter.create(base)
     empty = conn.execute("SELECT 1 FROM doc LIMIT 1").fetchone() is None
-    # 不是 git 仓库的目录没有 commit 可比，停机期间改了什么看不出来：每次启动都重建一遍
-    if Path(base.kb_root).is_dir() and (empty or starter.commit_of(base.kb_root) is None):
+    commit = starter.commit_of(base.kb_root)
+    # 不是 git 仓库的目录没有 commit 可比，停机期间改了什么看不出来：每次启动都重建一遍。
+    # commit 对不上也重建：停机期间拉过新版本，或者换了个知识库目录，索引里还是上一个的内容。
+    # 升级后分词、解析的规则变了同样要重建
+    aligned = commit is not None and commit == get_meta(conn, "commit_sha") and is_current(conn)
+    if Path(base.kb_root).is_dir() and (empty or not aligned):
         lines.append(_index(conn, base))
     elif empty:
         lines.append(f"⚠ 知识库还没有内容：{base.kb_root}")
@@ -114,11 +119,6 @@ def cmd_hook(args) -> int:
 
     from canon.gitserve import hooks
 
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8")
-        except (AttributeError, ValueError, OSError):
-            pass
     pusher = os.environ.get("REMOTE_USER", "")
     options = hooks.push_options(os.environ)
     quarantine = hooks.detach_git_env(os.environ)
@@ -147,7 +147,7 @@ def cmd_index(args) -> int:
 
     settings, conn = _open(args)
     try:
-        print(_index(conn, settings))
+        print(_index(conn, settings, fresh=True))
     except WriteBusy as exc:
         print(f"{exc}（等了 30 秒还没轮到）", file=sys.stderr)
         return 1
@@ -451,6 +451,24 @@ def _exit_cleanly_on_stop_signal():
     return restore
 
 
+def _fold_wal(db_path: Path) -> None:
+    """停机收尾：把 WAL 并回 ``index.db`` 并截成零字节。
+
+    后台线程的连接是随进程一起没的，SQLite 没机会自己收；留下的 WAL 会在下次打开时套到 ``index.db`` 上——
+    要是中间有人拿备份覆盖过 ``index.db``，恢复就白做了。等不到锁（某个后台线程正写着）就算了：
+    数据没有丢，恢复步骤里也写了要删它。
+    """
+    try:
+        conn = connect(db_path)
+        try:
+            conn.execute("PRAGMA busy_timeout = 1000")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        print(f"⚠ 停机时没能收起 WAL：{exc}", file=sys.stderr)
+
+
 def cmd_serve(args) -> int:
     import uvicorn
 
@@ -510,10 +528,11 @@ def cmd_serve(args) -> int:
         )
     from canon.starter import commit_of
 
+    watching = None
     if not base.writeback_enabled or commit_of(base.kb_root) is None:
         from canon.indexing import watch
 
-        watch.start(base)
+        watching = watch.start(base)
         print(f"自动刷新已启动：{base.kb_root} 里的文件变了会重建索引", file=sys.stderr)
     if base.writeback_enabled:
         # 写回的后台活（预处理、定时同步、推送重试、认领过期、就绪自检）只在这里起
@@ -583,13 +602,33 @@ def cmd_serve(args) -> int:
             stats_stop.set()
             stats_thread.join(timeout=5)
             usage_stats.flush_now(base)
+            if watching is not None:  # 它可能正在重建索引、占着写锁，等它停下才收得起 WAL
+                watch_thread, watch_stop = watching
+                watch_stop.set()
+                watch_thread.join(timeout=5)
+            _fold_wal(base.db_path)
         finally:
             restore_signals()
     return 0
 
 
 def cmd_user(args) -> int:
-    """账号管理。第一个管理员必须能在没有 web 的情况下建出来。"""
+    """账号管理。第一个管理员必须能在没有 web 的情况下建出来。名字、角色写错了只说一句话，退出码 1。"""
+    from canon.identity.access import UnknownRole
+    from canon.identity.users import UnknownUser
+
+    try:
+        return _user(args)
+    except UnknownUser as exc:
+        print(f"没有这个账号：{exc.args[0]}", file=sys.stderr)
+    except UnknownRole as exc:
+        print(f"没有这个角色：{exc}（canon role list 看有哪些）", file=sys.stderr)
+    except (ValueError, PermissionError) as exc:
+        print(str(exc), file=sys.stderr)
+    return 1
+
+
+def _user(args) -> int:
     import secrets
 
     from canon.identity.auth import issue_api_token, list_api_tokens
@@ -629,13 +668,25 @@ def cmd_user(args) -> int:
     if action == "token":
         from canon.identity.auth import MAX_API_TOKENS, TokenLimit
 
-        if args.revoke:
+        if args.revoke is not None:
             from canon.identity.auth import revoke_api_token
 
-            if not revoke_api_token(conn, args.revoke):
+            if len(args.revoke) < 8:
+                print("至少给 token_hash 的前 8 位", file=sys.stderr)
+                return 1
+            found = conn.execute(
+                "SELECT token_hash, username, name FROM api_token WHERE substr(token_hash, 1, length(?1)) = ?1 AND revoked = 0",
+                (args.revoke,),
+            ).fetchall()
+            if not found:
                 print("没有这个 token_hash", file=sys.stderr)
                 return 1
-            print("已吊销")
+            if len(found) > 1:
+                print(f"有 {len(found)} 个 token 以 {args.revoke} 开头，多给几位", file=sys.stderr)
+                return 1
+            token = found[0]
+            revoke_api_token(conn, token["token_hash"])
+            print(f"已吊销 {token['username']} 的 token：{token['name'] or '(无备注)'}")
             return 0
         if args.list:
             rows = list_api_tokens(conn, args.username, include_revoked=args.all)
@@ -644,7 +695,7 @@ def cmd_user(args) -> int:
                 kind = "可写" if t["can_write"] else "只读"
                 used = t["last_used"] or "从未使用"
                 print(
-                    f"{t['token_hash'][:16]}…  {t['name'] or '(无备注)':<20} {state:<6} {kind:<4} {used}"
+                    f"{t['token_hash'][:16]}  {t['name'] or '(无备注)':<20} {state:<6} {kind:<4} {used}"
                 )
             live = sum(1 for t in rows if not t["revoked"])
             print(f"—— {live}/{MAX_API_TOKENS} 个有效")
@@ -802,7 +853,7 @@ def _coerce_arg(value: str) -> bool | str:
 
 
 def cmd_writeback(args) -> int:
-    """写回状态与修复。status 真查一遍就绪；repair 默认只报告。"""
+    """写回状态与修复。status 真查一遍就绪；repair 默认只报告，外加清掉残留的 git 锁文件。"""
     from canon.writeback import readiness
     from canon.writeback.repair import repair
     from canon.writeback.sync import META_SYNC_ERROR, META_SYNCED_AT
@@ -1139,7 +1190,7 @@ def build_parser() -> argparse.ArgumentParser:
     ut.add_argument("--name", help="备注")
     ut.add_argument("--list", action="store_true", help="列出该用户有效的 token")
     ut.add_argument("--all", action="store_true", help="配合 --list：把吊销掉的也列出来")
-    ut.add_argument("--revoke", help="按 token_hash 吊销")
+    ut.add_argument("--revoke", help="按 token_hash 吊销，照抄 --list 显示的那一截就行")
     ut.add_argument("--write", action="store_true", help="签一枚可写 token（账号要有写权限）")
     u.set_defaults(func=cmd_user)
 
@@ -1167,7 +1218,7 @@ def build_parser() -> argparse.ArgumentParser:
     w = sub.add_parser("writeback", help="写回：就绪状态与线上工作副本的修复")
     wsub = w.add_subparsers(dest="wb_action", required=True)
     wsub.add_parser("status", help="真查一遍就绪：开关、就绪与原因、未推送提交、上次同步")
-    wr = wsub.add_parser("repair", help="查看线上工作副本的状况（默认只报告，不动任何东西）")
+    wr = wsub.add_parser("repair", help="查看线上工作副本的状况（默认只报告；残留的 git 锁文件会直接清掉）")
     wr.add_argument(
         "--discard-uncommitted",
         action="store_true",
@@ -1235,8 +1286,20 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _safe_output(*, utf8: bool) -> None:
+    """Windows 上接了管道或重定向就按系统代码页（中文系统是 GBK）编码，⚠、⏳ 和文档里的 emoji 编不了，
+    整条命令会抛 UnicodeEncodeError。给人看的仍按系统编码，编不了的换成 ?——一律改成 UTF-8 的话，
+    终端里的中文反而变乱码。给程序读的（``utf8``）固定 UTF-8。"""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(**({"encoding": "utf-8"} if utf8 else {"errors": "replace"}))
+        except (AttributeError, ValueError, OSError):  # 被换成了别的对象（测试、嵌入调用）
+            pass
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    _safe_output(utf8=args.func in (cmd_hook, cmd_tool) or getattr(args, "json", False))
     return args.func(args)
 
 

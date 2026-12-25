@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
 import subprocess
 
 import pytest
 
 from conftest import commit_file, git, parse_trailers
+from canon.core import audit
 from canon.core.audit import recent
 from canon.core.version import content_version
 from canon.identity.access import viewer_for
@@ -259,6 +261,103 @@ def test_moving_a_page_and_fixing_its_path_links_in_the_same_round_passes(kb):
     assert M.check(kb.conn, kb.settings).code == M.EXIT_OK
 
 
+GUIDE_FM = "---\nupdated: 2026-10-01\n---\n"
+
+
+def _guide(kb):
+    """一个目录，里面几篇用相对链接互指，再链一篇目录外的。"""
+    pages = {
+        "README.md": "[甲](a.md) [乙](b.md)\n",
+        "a.md": GUIDE_FM + "\n[乙](b.md) [回目录](README.md) [表](../program/databases/crm-库表结构.md)\n",
+        "b.md": GUIDE_FM + "\n[甲](a.md) [[a]]\n",
+    }
+    for name, text in pages.items():
+        commit_file(kb.repo, f"guide/{name}", text, f"加 {name}")
+    git(kb.repo, "push", "-q", "origin", "HEAD")
+    sync(kb.conn, kb.settings)
+    _begin(kb)
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_renaming_a_whole_directory_keeps_the_links_inside_it(kb, edited):
+    """目录整体改名，里面的相对链接跟着一起走，没有断；顺手改了内容也一样。"""
+    _guide(kb)
+    git(kb.edit, "mv", "guide", "handbook")
+    if edited:
+        for name in ("a.md", "b.md"):
+            _write(kb.edit, f"handbook/{name}", _text(kb.edit, f"handbook/{name}") + "\n顺手补一句，内容不长\n")
+    out = M.check(kb.conn, kb.settings)
+    assert out.code == M.EXIT_OK, out.lines
+
+
+def test_a_directory_rename_still_reports_links_from_outside(kb):
+    _guide(kb)
+    commit_file(kb.repo, "llm/x.md", GUIDE_FM + "\n[甲](../guide/a.md)\n", "目录外的反链", push=True)
+    sync(kb.conn, kb.settings)
+    assert M.begin(kb.conn, kb.settings, as_user="lisi").code == M.EXIT_OK
+    git(kb.edit, "mv", "guide", "handbook")
+    out = M.check(kb.conn, kb.settings)
+    assert out.code == M.EXIT_ERROR and _said(out, "1 处断链：[[x]]:1"), out.lines
+    _write(kb.edit, "llm/x.md", GUIDE_FM + "\n[甲](../handbook/a.md)\n")
+    assert M.check(kb.conn, kb.settings).code == M.EXIT_OK
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_moving_a_directory_deeper_reports_its_own_links_that_break(kb, edited):
+    """目录搬深了一层：互指的还通，``../`` 指到目录外的断了——站内移动会重算，推送的要自己改好。"""
+    _guide(kb)
+    (kb.edit / "docs").mkdir()
+    git(kb.edit, "mv", "guide", "docs/guide")
+    if edited:
+        _write(kb.edit, "docs/guide/a.md", _text(kb.edit, "docs/guide/a.md") + "\n顺手补一句，内容不长\n")
+    out = M.check(kb.conn, kb.settings)
+    assert out.code == M.EXIT_ERROR, out.lines
+    assert _said(out, "✗ docs/guide/a.md：[links_resolve]") and _said(out, "docs/program/databases/crm-库表结构.md")
+    assert len([line for line in out.lines if line.startswith("✗")]) == 1, out.lines
+
+
+def test_a_link_already_broken_before_the_move_is_not_new(kb):
+    _guide(kb)
+    commit_file(kb.repo, "guide/c.md", GUIDE_FM + "\n[没有这篇](nope.md)\n", "本来就断", push=True)
+    sync(kb.conn, kb.settings)
+    assert M.begin(kb.conn, kb.settings, as_user="lisi").code == M.EXIT_OK
+    (kb.edit / "guide/c.md").replace(kb.edit / "llm/c.md")
+    assert M.check(kb.conn, kb.settings).code == M.EXIT_OK
+
+
+def test_a_move_git_did_not_recognise_as_a_rename_keeps_the_name(kb):
+    """搬家的同时大改内容，git 认成删一篇、新建一篇：名字还在，``[[a]]`` 照样有着落。"""
+    _guide(kb)
+    (kb.edit / "guide/a.md").unlink()
+    _write(kb.edit, "llm/a.md", GUIDE_FM + "\n" + "".join(f"第 {i} 行全是新写的\n" for i in range(30)))
+    _write(kb.edit, "guide/README.md", "[甲](../llm/a.md) [乙](b.md)\n")
+    _write(kb.edit, "guide/b.md", GUIDE_FM + "\n[甲](../llm/a.md) [[a]]\n")
+    commit_file(kb.repo, "llm/y.md", GUIDE_FM + "\n[[a]]\n", "没改的反链", push=True)
+    sync(kb.conn, kb.settings)
+    assert {s for s, _, _ in M._worktree_changes(kb.edit)} == {"A", "D", "M"}, "这一条要的就是没认成改名"
+    out = M.check(kb.conn, kb.settings)
+    assert out.code == M.EXIT_OK, out.lines
+
+
+def test_each_changed_document_is_scanned_a_fixed_number_of_times(kb, monkeypatch):
+    """N 篇一起搬，每篇只解析固定几遍：逐篇重扫全部改动的话是 N² 次。"""
+    from canon.writeback import gates
+
+    seen = []
+    real = gates.extract_relative_links
+    monkeypatch.setattr(gates, "extract_relative_links", lambda body, path: seen.append(path) or real(body, path))
+    for i in range(12):
+        commit_file(kb.repo, f"guide/p{i}.md", GUIDE_FM + f"\n第 {i} 篇 [下一篇](p{(i + 1) % 12}.md)\n" + "一行正文\n" * 10)
+    git(kb.repo, "push", "-q", "origin", "HEAD")
+    sync(kb.conn, kb.settings)
+    _begin(kb)
+    git(kb.edit, "mv", "guide", "handbook")
+    for i in range(12):
+        _write(kb.edit, f"handbook/p{i}.md", _text(kb.edit, f"handbook/p{i}.md") + "\n补一句\n")
+    assert M.check(kb.conn, kb.settings).code == M.EXIT_OK
+    assert len(seen) <= 12 * 3, len(seen)
+
+
 def test_check_with_nothing_changed(kb):
     _begin(kb)
     out = M.check(kb.conn, kb.settings)
@@ -289,6 +388,19 @@ def test_publish_makes_one_commit_signed_by_the_maintainer(kb):
     sync(kb.conn, kb.settings)
     assert "- 这一节已核实。" in _text(kb.repo, FLOW)
     assert recent(kb.conn, action="maintenance_publish")
+
+
+def test_a_finished_publish_is_not_a_failure_when_its_audit_row_cannot_be_written(kb, monkeypatch, caplog):
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    _begin(kb)
+    _write(kb.edit, FLOW, _text(kb.edit, FLOW) + "\n补一句。\n")
+    monkeypatch.setattr(audit, "record", locked)
+    out = M.publish(kb.conn, kb.settings, "补一句")
+    assert out.code == M.EXIT_OK, out.lines
+    assert _head(kb.edit) == git(kb.origin, "rev-parse", "main").strip()
+    assert "maintenance_publish" in caplog.text
 
 
 def test_a_gate_failure_commits_nothing_then_override_records_it(kb):

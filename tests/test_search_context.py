@@ -60,6 +60,15 @@ def test_snippet_expands_backwards_when_there_is_no_next():
     assert "命中词" in s and "前文内容" in s
 
 
+def test_text_borrowed_from_the_section_before_carries_its_own_heading():
+    """冒号后面紧跟的就是面包屑那一节的字；从上一节补来的另写标题，不能算在这一节头上。"""
+    body = "开头没有标题。\n# 手册\n\n## 退款\n三天到账。\n\n## 提现\n命中词，当天到账。\n"
+    s = make_context_snippet(body, ["命中词"])
+    assert s == "手册 > 提现:命中词，当天到账。 … 退款:三天到账。"
+    middle = make_context_snippet(body + "\n## 充值\n实时到账。\n", ["命中词"])
+    assert middle == "手册 > 提现:命中词，当天到账。 实时到账。 … 退款:三天到账。"
+
+
 def test_snippet_windows_inside_an_overlong_section():
     body = "# t\n" + "铺垫。" * 200 + "命中词。" + "收尾。" * 200
     s = make_context_snippet(body, ["命中词"])
@@ -92,6 +101,19 @@ def test_snippet_locates_terms_inside_code_fences():
 def test_snippet_falls_back_to_make_snippet_when_no_term_found():
     body = "# t\n" + "正文内容。" * 60
     assert make_context_snippet(body, ["根本不存在"]) == make_snippet(body, ["根本不存在"])
+
+
+def test_snippet_finds_a_term_typed_in_another_case():
+    """全文索引不分大小写：搜 mysql 命中写着 MySQL 的文档，摘要就得落在那里，不能是文章开头。"""
+    body = "# 手册\n" + "铺垫。" * 200 + "\n## 主从\n" + "说明。" * 200 + "先停 MySQL 再切换。" + "收尾。" * 200
+    for term in ("mysql", "MYSQL", "MySQL"):
+        s = make_context_snippet(body, [term])
+        assert s.startswith("手册 > 主从:") and "MySQL" in s
+
+
+def test_snippet_counts_terms_of_either_case_together():
+    body = "# 甲\n只有 mysql。\n# 乙\nmysql 与 OAuth 都有。\n"
+    assert make_context_snippet(body, ["mysql", "oauth"]).startswith("乙:")
 
 
 def test_snippet_without_terms_keeps_head_behavior():

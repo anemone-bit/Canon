@@ -5,6 +5,7 @@ import pytest
 
 from canon.core.db import connect, init_schema
 from canon.identity.access import set_role_write_scopes
+from canon.indexing.indexer import Indexer
 from canon.writeback import readiness
 from canon.writeback.proposals import EDIT_VIA, NEED_WRITER
 
@@ -238,6 +239,32 @@ def test_reading_one_proposal_is_for_the_author_the_writers_and_admin(make_accou
     assert login("dev2").get(f"/api/proposals/{pid}").status_code == 200, "涉及目录的写权限者要能打开来审"
     assert login("boss").get(f"/api/proposals/{pid}").status_code == 200
     assert login("qa1").get(f"/api/proposals/{pid}").status_code == 404
+
+
+def test_a_move_shows_the_text_only_to_those_who_can_see_the_source(make_account, login, live_app):
+    """能写目标目录就打得开这条移动；但看不到源目录的人，只该看到从哪挪到哪。"""
+    source = "program/apis/crm/crm-Customer.md"
+    (live_app.settings.kb_root / source).write_text(
+        "---\nservice: crm\ncontroller: CustomerController\nevidence: 源码核实\nstatus: 已上线\nupdated: 2026-08-28\n---\n\n"
+        "# 客户\n\n机密一行：价格是 42\n\n[库表](../../databases/crm-库表结构.md)\n",
+        encoding="utf-8",
+    )
+    conn = _conn(live_app)
+    Indexer(conn).full_rebuild(live_app.settings.kb_root, commit_sha="deadbeef")
+    conn.close()
+    make_account("boss", ["admin"])
+    make_account("petra", ["product"])
+    _grant(live_app, "product", [("requirements", True)])
+    move = {"kind": "move", "target_basename": "crm-Customer", "target_zone": "requirements", "rationale": "归到需求"}
+    r = login("boss").post("/api/proposals", json=move)
+    assert r.status_code == 201, r.text[:300]
+    assert "机密一行" in r.json()["diff"] and "+[库表](../program/databases/" in r.json()["diff"]
+
+    petra = login("petra")
+    assert petra.get("/api/doc/crm-Customer").status_code == 404
+    seen = petra.get(f"/api/proposals/{r.json()['id']}")
+    assert seen.status_code == 200, "目标目录的写权限者照旧打得开"
+    assert seen.json()["diff"] == f"rename from {source}\nrename to requirements/crm-Customer.md\n"
 
 
 def test_rejecting_records_the_reason(make_account, login, live_app):

@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import datetime
 
+from burst_helpers import burst, slow_verify
+
 from canon.core.audit import CST
 from canon.core.db import connect, init_schema
 
@@ -88,6 +90,30 @@ def test_a_locked_out_attempt_is_audited(live_app, make_account):
         conn.close()
     assert len(rows) == 6
     assert sum('"locked": true' in r["detail"] for r in rows) == 1
+
+
+def test_a_burst_of_simultaneous_guesses_still_gets_only_five_tries(live_app, make_account, monkeypatch):
+    """同一刻到的请求不能都看到「还没锁」：一波 16 个，真去验密码的只有 5 个，其余 429。"""
+    make_account("henry", ["admin"])
+    c = live_app()
+    tried = slow_verify(monkeypatch)
+
+    codes = burst(16, lambda: _post(c, "henry", "nope").status_code)
+
+    assert sorted(codes) == [401] * 5 + [429] * 11
+    assert len(tried) == 5
+    assert _post(c, "henry", GOOD).status_code == 429
+
+
+def test_simultaneous_correct_logins_never_lock_the_account(live_app, make_account, monkeypatch):
+    """正在验的那几次还没有结果，不能当失败算：几个标签页一起登、密码都对，一个都不该被拒。"""
+    make_account("henry", ["admin"])
+    c = live_app()
+    for _ in range(4):
+        _post(c, "henry", "nope")
+    slow_verify(monkeypatch, 0.01)
+
+    assert burst(8, lambda: _post(c, "henry", GOOD).status_code) == [200] * 8
 
 
 # ── cookie 的 Secure ───────────────────────────────────────────────

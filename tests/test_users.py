@@ -1,6 +1,6 @@
 import pytest
 
-from canon.identity.access import viewer_from_db
+from canon.identity.access import UnknownRole, viewer_from_db
 from canon.identity.users import (
     UnknownUser,
     UserExists,
@@ -37,6 +37,14 @@ def test_duplicate_username_is_refused(conn):
 def test_blank_username_is_refused(conn):
     with pytest.raises(ValueError):
         create_user(conn, "   ", "pw")
+
+
+def test_an_unknown_role_leaves_no_account_behind(conn):
+    """角色拼错：账号不能先落了库——随机密码还没印出来，没人知道它。"""
+    with pytest.raises(UnknownRole):
+        create_user(conn, "alice", "pw", roles=["dev", "edtor"])
+    assert get_user(conn, "alice") is None
+    create_user(conn, "alice", "pw", roles=["dev"])
 
 
 def test_set_roles_replaces_not_appends(conn):

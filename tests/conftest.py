@@ -25,8 +25,16 @@ def mini_kb() -> Path:
     return MINI_KB
 
 
+from argon2 import PasswordHasher  # noqa: E402
+
 from canon.core.db import connect, init_schema  # noqa: E402
 from canon.identity import access  # noqa: E402
+from canon.identity import auth as _auth  # noqa: E402
+
+#: 口令哈希换成最便宜的参数：建号、登录每次省约 40 毫秒，几百条用例都要走。
+#: 生产参数由 ``test_auth.py`` 对着 ``STOCK_HASHER`` 单独验
+STOCK_HASHER = _auth._hasher
+_auth._hasher = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)
 
 #: 测试用的团队：五种角色、按目录给不同的可见范围，配套 ``fixtures/mini_kb/canon.toml`` 声明的目录。
 #: 产品自带的角色只有 admin / editor / reader 三种且都看得到全库，验不出硬墙——硬墙是这套测试的重点。
@@ -398,19 +406,39 @@ def commit_file(
     return git(repo, "rev-parse", "HEAD").strip()
 
 
-@pytest.fixture
-def git_kb(tmp_path, mini_kb):
-    """mini_kb 的 git 工作副本（tmp_path/kb）+ bare 远端（tmp_path/origin.git），main 已推上去。"""
-    origin = tmp_path / "origin.git"
-    git(tmp_path, "init", "--bare", "-q", "-b", "main", str(origin))
-    repo = tmp_path / "kb"
-    shutil.copytree(mini_kb, repo)
+@pytest.fixture(scope="session")
+def _git_kb_template(tmp_path_factory):
+    """建好的一套 git_kb，每个测试进程只建一次：从零建要起 10 次 git（Windows 上半秒多），
+    近九百条用例都要一份，各自复制（约 30 毫秒）就够了。"""
+    root = tmp_path_factory.mktemp("git-kb-template")
+    origin = root / "origin.git"
+    git(root, "init", "--bare", "-q", "-b", "main", str(origin))
+    repo = root / "kb"
+    shutil.copytree(MINI_KB, repo)
     git(repo, "init", "-q", "-b", "main")
     _quiet_config(repo)
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "init")
     git(repo, "remote", "add", "origin", str(origin))
     git(repo, "push", "-q", "-u", "origin", "main")
+    # 复制之后要改的只有远端地址：先写成占位符，用的时候替换，不必再起一次 git
+    config = repo / ".git" / "config"
+    text = config.read_text(encoding="utf-8")
+    url = next(line for line in text.splitlines() if line.strip().startswith("url = "))
+    config.write_text(text.replace(url, "\turl = {origin}"), encoding="utf-8", newline="\n")
+    return repo, origin
+
+
+@pytest.fixture
+def git_kb(tmp_path, _git_kb_template):
+    """mini_kb 的 git 工作副本（tmp_path/kb）+ bare 远端（tmp_path/origin.git），main 已推上去。"""
+    made_repo, made_origin = _git_kb_template
+    repo, origin = tmp_path / "kb", tmp_path / "origin.git"
+    shutil.copytree(made_origin, origin)
+    shutil.copytree(made_repo, repo)
+    config = repo / ".git" / "config"
+    text = config.read_text(encoding="utf-8")
+    config.write_text(text.replace("{origin}", origin.as_posix()), encoding="utf-8", newline="\n")
     return repo, origin
 
 

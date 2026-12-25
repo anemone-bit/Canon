@@ -1,7 +1,11 @@
 import datetime
+import threading
+import time
 
 import pytest
+from burst_helpers import burst
 
+from canon.identity import auth
 from canon.identity.auth import (
     create_session,
     hash_password,
@@ -19,7 +23,7 @@ from canon.identity.auth import (
     token_hash,
     verify_password,
 )
-from canon.identity.users import authenticate, create_user, set_password, set_status
+from canon.identity.users import NO_PASSWORD, authenticate, create_user, set_password, set_status
 
 NOW = datetime.datetime(2026, 8, 28, 10, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
 
@@ -28,6 +32,14 @@ NOW = datetime.datetime(2026, 8, 28, 10, 0, tzinfo=datetime.timezone(datetime.ti
 def u(conn):
     create_user(conn, "henry", "s3cret", roles=["admin"], created_by="bootstrap")
     return conn
+
+
+def test_production_password_hashing_is_not_the_cheap_test_one():
+    """测试夹具把哈希调便宜了；产品自己用的参数不低于 OWASP 对 argon2id 的下限（19 MiB、2 轮）。"""
+    from conftest import STOCK_HASHER
+
+    assert STOCK_HASHER.hash("x").startswith("$argon2id$")
+    assert STOCK_HASHER.memory_cost >= 19 * 1024 and STOCK_HASHER.time_cost >= 2
 
 
 def test_password_hash_is_not_the_plaintext_and_is_salted():
@@ -49,6 +61,68 @@ def test_authenticate(u):
     assert authenticate(u, "henry", "s3cret").username == "henry"
     assert authenticate(u, "henry", "nope") is None
     assert authenticate(u, "ghost", "s3cret") is None
+
+
+class SpyHasher:
+    """替掉 argon2：记下算了几次、同一刻最多几个在算。"""
+
+    def __init__(self, seconds: float = 0.0):
+        self.seconds, self.total, self.running, self.peak = seconds, 0, 0, 0
+        self._lock = threading.Lock()
+
+    def _compute(self):
+        with self._lock:
+            self.total += 1
+            self.running += 1
+            self.peak = max(self.peak, self.running)
+        time.sleep(self.seconds)
+        with self._lock:
+            self.running -= 1
+
+    def hash(self, password):
+        self._compute()
+        return "spy"
+
+    def verify(self, password_hash, password):
+        self._compute()
+        return False
+
+
+def test_every_kind_of_failed_login_costs_one_hash(u, monkeypatch):
+    """不存在、停用、没有密码的账号也照样算一次：秒回的话，掐表就能问出哪些用户名是真的。"""
+    create_user(u, "left", "s3cret")
+    set_status(u, "left", "disabled")
+    create_user(u, "viaLark", None)
+    for username, password in [
+        ("henry", "nope"), ("ghost", "nope"), ("left", "s3cret"), ("viaLark", NO_PASSWORD),
+    ]:
+        spy = SpyHasher()
+        monkeypatch.setattr(auth, "_hasher", spy)
+        assert authenticate(u, username, password) is None, username
+        assert spy.total == 1, username
+
+
+def test_at_most_four_hashes_run_at_once(monkeypatch):
+    """一次 argon2 要 64 MiB：几十个登录一起算会把内存顶爆，验密码与存密码共用四个名额。"""
+    spy = SpyHasher(0.02)
+    monkeypatch.setattr(auth, "_hasher", spy)
+    jobs = iter([lambda: verify_password("h", "x"), lambda: verify_password(None, "x"), lambda: hash_password("x")] * 6)
+
+    burst(18, lambda: next(jobs)())
+
+    assert spy.total == 18
+    assert 1 < spy.peak <= 4
+
+
+def test_a_login_attempt_that_blows_up_gives_its_turn_back():
+    """验到一半抛错（比如库出了问题）：不算试错，也不能把这个用户名后面的人永远堵在门外。"""
+    def broken():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        auth.login_attempt("henry", broken)
+    assert "henry" not in auth._login_failures
+    assert auth.login_attempt("henry", lambda: "ok") == "ok"
 
 
 def test_disabled_user_cannot_authenticate_or_get_a_session(u):

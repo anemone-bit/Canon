@@ -135,9 +135,27 @@ describe('关系图：整页画布与浮层控件', () => {
     const { wrapper } = await mountAt()
     const stats = wrapper.get('.stats')
     expect(stats.text()).toContain('800 个节点 · 3187 条边')
-    expect(stats.get('.badge-warn').text()).toBe('已按度数截断')
+    expect(stats.get('.badge-warn').text()).toBe('文档太多，只画了一部分')
     expect(stats.text()).toContain('只画你看得到的文档')
     expect(wrapper.get('h1').text()).toBe('全局图')
+  })
+
+  it('局部图里的服务枢纽：图例有「服务」，清单里点得到服务页，画布上点它也去服务页', async () => {
+    const { wrapper, router } = await mountAt('/graph?scope=local&key=account')
+    expect(wrapper.findAll('.legend li').map((l) => l.text())).toContain('服务')
+    const graph = wrapper.findComponent(ForceGraphStub)
+    expect((graph.props('nodes') as { data: { kind: string } }[]).map((n) => n.data.kind)).toContain('service')
+
+    const lists = wrapper.get<HTMLDetailsElement>('details.fallback')
+    lists.element.open = true
+    await lists.trigger('toggle')
+    const hub = lists.findAll('li').find((l) => l.text().includes('service'))!
+    expect(hub.text()).toContain('account')
+    expect(hub.getComponent(RouterLinkStub).props('to')).toBe('/service/account')
+
+    graph.vm.$emit('navigate', '/service/account')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/service/account')
   })
 
   it('左下图例：服务、有连线的 zone、没有链接的文档', async () => {

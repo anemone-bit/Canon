@@ -4,6 +4,7 @@ import { reactive, ref } from 'vue'
 
 import AskDialog from '../AskDialog.vue'
 import { ApiError, api } from '../../api'
+import { copyText } from '../../lib/clipboard'
 import { zoneColor } from '../../lib/zoneColor'
 import { useToast } from '../../stores/toast'
 import type { AdminPayload, AdminUser } from '../../types'
@@ -156,12 +157,8 @@ function revoke(hash: string) {
 
 async function copySecret() {
   if (!secret.value) return
-  try {
-    await navigator.clipboard.writeText(secret.value.value)
-    toast.push('已复制到剪贴板')
-  } catch {
-    toast.push('浏览器不让复制，手动选中吧', 'warn')
-  }
+  if (await copyText(secret.value.value)) toast.push('已复制到剪贴板')
+  else toast.push('浏览器不让复制，手动选中吧', 'warn')
 }
 
 /** 头像：用户名首字母。 */

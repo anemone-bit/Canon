@@ -27,5 +27,9 @@ export const useToast = defineStore('toast', () => {
     items.value = items.value.filter((t) => t.id !== id)
   }
 
-  return { items, push, dismiss }
+  function clear() {
+    items.value = []
+  }
+
+  return { items, push, dismiss, clear }
 })

@@ -220,7 +220,7 @@ const layoutOpen = ref(roomy())
       <div v-if="data" class="pop stats">
         <p class="counts num">
           <strong>{{ data.counts.nodes }}</strong> 个节点 · <strong>{{ data.counts.edges }}</strong> 条边
-          <span v-if="data.truncated" class="badge badge-warn">已按度数截断</span>
+          <span v-if="data.truncated" class="badge badge-warn">文档太多，只画了一部分</span>
         </p>
         <p class="hint">只画你看得到的文档；跨到不可见节点的边已丢弃，不留占位。</p>
       </div>

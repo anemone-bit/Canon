@@ -17,7 +17,7 @@ from typing import Any
 
 from canon.core.db import connect, get_meta, set_meta
 from canon.indexing.gitsync import git_run
-from canon.indexing.indexer import SKIP_DIRS, Indexer
+from canon.indexing.indexer import SKIP_DIRS, Indexer, unread_is_back
 from canon.writeback.lock import WriteBusy, kb_write_lock
 
 log = logging.getLogger("canon.watch")
@@ -44,7 +44,8 @@ def _already_indexed(conn: Any, root: Path, commit: str | None) -> bool:
     """git 副本停在索引记的那个 commit、工作树也干净：别处（推送后的钩子）已经对齐过了。"""
     if commit is None or commit != get_meta(conn, "commit_sha"):
         return False
-    status = git_run(root, "status", "--porcelain")
+    # 不加的话 status 会顺手刷新 .git/index，而这可能是用户自己的仓库，说好了只读
+    status = git_run(root, "--no-optional-locks", "status", "--porcelain")
     return status.returncode == 0 and not status.stdout.strip()
 
 
@@ -63,14 +64,15 @@ class Watcher:
         now = signature(root)
         conn = connect(self.settings.db_path)
         try:
-            if now == get_meta(conn, META_TREE):
+            back = unread_is_back(conn, root)
+            if now == get_meta(conn, META_TREE) and not back:
                 return False
             if now != self._seen:
                 self._seen = now
                 return False
             with kb_write_lock(self.settings.lock_path):
                 commit = commit_of(root)
-                rebuilt = not _already_indexed(conn, root, commit)
+                rebuilt = back or not _already_indexed(conn, root, commit)
                 if rebuilt:
                     stats = Indexer(conn).full_rebuild(root, commit_sha=commit)
                     for problem in stats.errors:

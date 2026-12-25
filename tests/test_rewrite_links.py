@@ -1,4 +1,5 @@
-"""改名时一起改写反链：四种链接形式、同一个 commit、反链不可写时不能勾、审核人再验一遍。"""
+"""改名时一起改写反链：四种链接形式、同一个 commit、反链不可写时不能勾、审核人再验一遍。
+移动时它自己的相对链接按新位置重算。"""
 
 from __future__ import annotations
 
@@ -227,3 +228,117 @@ def test_a_directory_move_rewrites_only_the_path_link(kb):
     publish(kb.conn, kb.settings, P.approve(kb.conn, BOSS, p.id, "好"), BOSS)
     assert _name_status(kb) == {("R", PAGES, "program/pages/admin/crm-管理端界面地图.md"), ("M", FLOW)}
     assert "[[program/pages/admin/crm-管理端界面地图]]" in _text(kb, FLOW)
+
+
+# ── 被移动的那篇自己的相对链接 ──────────────────────────────────
+
+GUIDE = "business_documentation/guide.md"
+MOVED_GUIDE = "business_documentation/deep/er/guide.md"
+#: 相对链接的各种写法：文档、带小节、带标题、图片、链接里套图、目录、从库根算起、指向自己；
+#: 之后是不该动的：本来就断的、网址、只有锚点、行内代码与围栏里的示例
+OWN_LINKS = (
+    "---\ntitle: 指南\nupdated: 2026-10-01\n---\n\n"
+    "[表](../program/databases/crm-库表结构.md#字段) [流转](platform/crm/crm-业务与数据流转.md \"说明\")\n"
+    "![](../attachments/x.png) [![图](../attachments/x.png)](platform/crm/crm-业务与数据流转.md)\n"
+    "[目录](platform/crm/) [根](/README.md) [本篇](guide.md#一)\n"
+    "[没有这篇](nope.md) [网址](https://example.com/a.md) [锚点](#一)\n"
+    "示例 `[表](platform/crm/crm-业务与数据流转.md)`\n\n"
+    + "".join(f"第 {i} 段正文，讲这一步怎么做。\n" for i in range(12)) +
+    "```md\n[表](platform/crm/crm-业务与数据流转.md)\n```\n"
+)
+OWN_LINKS_MOVED = (
+    "---\ntitle: 指南\nupdated: 2026-10-01\n---\n\n"
+    "[表](../../../program/databases/crm-库表结构.md#字段) "
+    "[流转](../../platform/crm/crm-业务与数据流转.md \"说明\")\n"
+    "![](../../../attachments/x.png) [![图](../../../attachments/x.png)]"
+    "(../../platform/crm/crm-业务与数据流转.md)\n"
+    "[目录](../../platform/crm/) [根](/README.md) [本篇](guide.md#一)\n"
+    + OWN_LINKS[OWN_LINKS.index("[没有这篇]") :]
+)
+
+
+@pytest.fixture
+def guide(kb):
+    commit_file(kb.repo, GUIDE, OWN_LINKS, "加一篇指南", push=True)
+    sync(kb.conn, kb.settings)
+    return kb
+
+
+def _move_guide(kb, viewer=WRITER):
+    return P.submit(
+        kb.conn, viewer, kind="move", target_basename="guide", target_zone="business_documentation",
+        target_dir="deep/er", rationale="归类",
+    )
+
+
+def _broken_links(kb, path):
+    rows = kb.conn.execute(
+        "SELECT l.target_raw FROM link l JOIN doc d ON d.id = l.src_doc "
+        "WHERE d.path = ? AND l.target_resolved IS NULL AND l.target_asset IS NULL", (path,)
+    )
+    return [r["target_raw"] for r in rows]
+
+
+def test_a_moved_document_keeps_its_own_relative_links_and_images(guide):
+    """换目录之后正文里的 ``../`` 全指错地方：不用勾，跟移动同一个 commit 重算；本来就断的不动。"""
+    kb = guide
+    p = _move_guide(kb)
+    assert _gate(p, "links_resolve")["ok"] is True
+    before = int(git(kb.repo, "rev-list", "--count", "HEAD"))
+    publish(kb.conn, kb.settings, P.approve(kb.conn, BOSS, p.id, "好"), BOSS)
+    assert int(git(kb.repo, "rev-list", "--count", "HEAD")) == before + 1
+    assert _name_status(kb) == {("R", GUIDE, MOVED_GUIDE)}
+    assert _text(kb, MOVED_GUIDE) == OWN_LINKS_MOVED
+    assert _broken_links(kb, MOVED_GUIDE) == ["business_documentation/deep/er/nope.md"], "只剩本来就断的那一处"
+    assert "正文里的 6 处相对链接按新位置重算了。" in git(kb.repo, "log", "-1", "--format=%B")
+
+
+def test_the_reviewer_sees_which_links_the_move_changes(guide):
+    diff = P.diff_for(guide.conn, BOSS, _move_guide(guide))
+    assert diff.startswith(f"rename from {GUIDE}\nrename to {MOVED_GUIDE}\n--- a/{GUIDE}\n+++ b/{MOVED_GUIDE}\n@@ ")
+    assert "-![](../attachments/x.png)" in diff and "+![](../../../attachments/x.png)" in diff
+
+
+def test_a_moved_crlf_file_with_a_bom_keeps_both(kb):
+    text = "\ufeff" + (LINKS + "[流转](platform/crm/crm-业务与数据流转.md)\n").replace("\n", "\r\n")
+    commit_file(kb.repo, GUIDE, text, "加一篇", push=True)
+    sync(kb.conn, kb.settings)
+    publish(kb.conn, kb.settings, P.approve(kb.conn, BOSS, _move_guide(kb).id, "好"), BOSS)
+    raw = (kb.repo / MOVED_GUIDE).read_bytes().decode("utf-8")
+    assert raw.startswith("\ufeff---\r\n") and "\n" not in raw.replace("\r\n", "")
+    assert "(../../platform/crm/" in raw
+
+
+def test_moving_together_with_backlinks_fixes_both_directions(guide):
+    """勾了一起改写反链：别人指向它的、它指向别人的，都在这一个 commit 里。"""
+    kb = guide
+    back = "business_documentation/b.md"
+    commit_file(kb.repo, back, "---\nupdated: 2026-10-01\n---\n见 [指南](guide.md)\n", "反链", push=True)
+    sync(kb.conn, kb.settings)
+    p = P.submit(
+        kb.conn, WRITER, kind="move", target_basename="guide", target_zone="business_documentation",
+        target_dir="deep/er", rationale="归类", rewrite_links=True,
+    )
+    publish(kb.conn, kb.settings, P.approve(kb.conn, BOSS, p.id, "好"), BOSS)
+    assert "[指南](deep/er/guide.md)" in _text(kb, back)
+    assert _text(kb, MOVED_GUIDE) == OWN_LINKS_MOVED
+
+
+def test_a_rename_in_place_only_touches_links_to_itself():
+    text = "[b](b.md) [本篇](a.md#一) [上](../c.md)\n"
+    new, n = L.rebase_links(text, old_path="guide/a.md", new_path="guide/z.md", exists=lambda p: True)
+    assert (new, n) == ("[b](b.md) [本篇](z.md#一) [上](../c.md)\n", 1)
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("<b c.md?plain=1#L3>", "<../guide/b c.md?plain=1#L3>"),
+        ("b%20c.md", "../guide/b%20c.md"),
+        ("%E8%A1%A8.md", "../guide/%E8%A1%A8.md"),
+        ("表.md", "../guide/表.md"),
+    ],
+)
+def test_a_rebased_address_is_written_the_way_it_was(old, new):
+    text, _ = L.rebase_links(f"[b]({old})\n", old_path="guide/a.md", new_path="ref/a.md", exists=lambda p: True)
+    assert text == f"[b]({new})\n"

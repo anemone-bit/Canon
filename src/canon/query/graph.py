@@ -11,13 +11,16 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 from canon.identity.access import Viewer
 from canon.query.docs import scope_clause
-from canon.query.services import public_service_sql, public_services
+from canon.query.services import public_services, visible_edge_sql
+
+#: 一张图最多画多少篇文档；再多浏览器画不动，也看不出东西
+MAX_DOCS = 800
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,15 +163,35 @@ def _neighbours(conn: sqlite3.Connection, ids: Iterable[int]) -> set[int]:
     return out
 
 
+def _best_connected(conn: sqlite3.Connection, ids: Collection[int], limit: int) -> list[int]:
+    """``ids`` 里链接（出链加反链）最多的 ``limit`` 篇。"""
+    degrees = {
+        r["id"]: r["n"]
+        for r in conn.execute(
+            "SELECT id, ("
+            "  SELECT count(*) FROM link WHERE src_doc = doc.id AND target_resolved IS NOT NULL"
+            ") + ("
+            "  SELECT count(*) FROM link WHERE target_resolved = doc.id"
+            ") AS n FROM doc"
+        )
+    }
+    return sorted(ids, key=lambda i: (-degrees.get(i, 0), i))[:limit]
+
+
 def local_graph(
-    conn: sqlite3.Connection, doc_id: int, *, viewer: Viewer, depth: int = 2
+    conn: sqlite3.Connection, doc_id: int, *, viewer: Viewer, depth: int = 2, limit: int = MAX_DOCS
 ) -> Graph:
-    """以某篇为中心的 N 跳邻域。出链与反链都走。"""
+    """以某篇为中心的 N 跳邻域。出链与反链都走。
+
+    超过 ``limit`` 篇就截断并标 truncated，先留近的，同样近的留链接多的：有一篇链到全库的目录页时，
+    两跳就能走遍整个库。
+    """
     centre = _visible_docs(conn, viewer, [doc_id])
     if doc_id not in centre:
         return Graph()
     frontier = {doc_id}
     reached = {doc_id}
+    truncated = False
     for _ in range(max(0, depth)):
         candidates = _neighbours(conn, frontier) - reached
         # 每一跳都先过可见性再扩散：不可见的节点不参与后续扩散，
@@ -176,47 +199,28 @@ def local_graph(
         visible = set(_visible_docs(conn, viewer, candidates))
         if not visible:
             break
+        room = limit - len(reached)
+        if len(visible) > room:
+            reached.update(_best_connected(conn, visible, room))
+            truncated = True
+            break
         reached |= visible
         frontier = visible
     rows = _visible_docs(conn, viewer, reached)
     nodes = [_node_for(r, focus=(i == doc_id)) for i, r in sorted(rows.items())]
     edges = _link_edges(conn, rows, set(rows))
-    edges += _service_edges(conn, rows, include_service_nodes=False)
-    return Graph(nodes=nodes, edges=edges)
-
-
-def _service_edges(
-    conn: sqlite3.Connection, docs: dict[int, sqlite3.Row], *, include_service_nodes: bool
-) -> list[Edge]:
-    """同一服务下两篇可见文档之间的服务边（不引入服务节点时）。"""
-    if not docs or include_service_nodes:
-        return []
-    marks = ", ".join("?" * len(docs))
-    # 只认由公共文档撑着的服务名（R6a）：边的标签就是服务名
-    rows = conn.execute(
-        f"SELECT se.service, se.doc, se.derivation FROM service_edge se "
-        f"WHERE se.doc IN ({marks}) AND {public_service_sql('se.service')}",
-        list(docs),
-    ).fetchall()
-    by_service: dict[str, list[int]] = {}
-    for r in rows:
-        by_service.setdefault(r["service"], []).append(r["doc"])
-    out: list[Edge] = []
-    for service, members in by_service.items():
-        uniq = sorted(set(members))
-        for i, a in enumerate(uniq):
-            for b in uniq[i + 1 :]:
-                out.append(Edge(doc_node_id(a), doc_node_id(b), "service", service))
-    return out
+    hub_nodes, hub_edges = _service_hubs(conn, rows, viewer=viewer, shared_only=True)
+    return Graph(nodes=nodes + hub_nodes, edges=edges + hub_edges, truncated=truncated)
 
 
 def service_graph(conn: sqlite3.Connection, service: str, *, viewer: Viewer) -> Graph:
     """服务视角：选定服务，展开其归属文档，按 zone 分布。"""
-    # 只认由公共文档撑着的服务名
-    if not public_services(conn, service):
+    if not public_services(conn, service, viewer=viewer):
         return Graph()
+    edge, params = visible_edge_sql(conn, viewer, "se")
     members = conn.execute(
-        "SELECT doc, derivation FROM service_edge WHERE service = ?", (service,)
+        f"SELECT se.doc, se.derivation FROM service_edge se WHERE se.service = ? AND {edge}",
+        [service, *params],
     ).fetchall()
     docs = _visible_docs(conn, viewer, [m["doc"] for m in members])
     if not docs:
@@ -239,7 +243,7 @@ def service_graph(conn: sqlite3.Connection, service: str, *, viewer: Viewer) -> 
 
 
 def _service_hubs(
-    conn: sqlite3.Connection, docs: dict[int, sqlite3.Row]
+    conn: sqlite3.Connection, docs: dict[int, sqlite3.Row], *, viewer: Viewer, shared_only: bool = False
 ) -> tuple[list[Node], list[Edge]]:
     """把「同一服务」画成星形，而不是两两相连。
 
@@ -247,18 +251,22 @@ def _service_hubs(
     两万条边，图既画不动也看不出东西。改成每个服务一个枢纽节点、文档连到枢纽，
     边数降到 O(n)，而且一眼能看出哪些文档归同一个服务。
 
-    只列出**有可见文档**的服务：一个服务全是你看不见的文档，它对你就不存在。
+    只列出**有可见文档**的服务：一个服务全是你看不见的文档，它对你就不存在。``shared_only`` 再去掉只有
+    一篇的：局部图看的是这几篇之间有什么关系，一个枢纽只挂一篇连不起谁。
     """
     if not docs:
         return [], []
     marks = ", ".join("?" * len(docs))
-    # 只认由公共文档撑着的服务名（R6a）：枢纽节点上写的就是服务名
+    # 枢纽节点上写的就是服务名：文档和边都看得见，名字才看得见
+    edge, params = visible_edge_sql(conn, viewer, "se")
     rows = conn.execute(
-        f"SELECT se.service, se.doc, se.derivation FROM service_edge se "
-        f"WHERE se.doc IN ({marks}) AND {public_service_sql('se.service')}",
-        list(docs),
+        f"SELECT se.service, se.doc, se.derivation FROM service_edge se WHERE se.doc IN ({marks}) AND {edge}",
+        [*docs, *params],
     ).fetchall()
-    services = sorted({r["service"] for r in rows})
+    members: dict[str, set[int]] = {}
+    for r in rows:
+        members.setdefault(r["service"], set()).add(r["doc"])
+    services = sorted(name for name, ids in members.items() if len(ids) > 1 or not shared_only)
     nodes = [
         Node(
             id=service_node_id(name),
@@ -271,6 +279,7 @@ def _service_hubs(
     edges = [
         Edge(service_node_id(r["service"]), doc_node_id(r["doc"]), "service", r["derivation"])
         for r in rows
+        if len(members[r["service"]]) > 1 or not shared_only
     ]
     return nodes, edges
 
@@ -279,7 +288,7 @@ def global_graph(
     conn: sqlite3.Connection,
     *,
     viewer: Viewer,
-    limit: int = 800,
+    limit: int = MAX_DOCS,
     service_hubs: bool = False,
 ) -> Graph:
     """全局图，按角色过滤。
@@ -295,23 +304,12 @@ def global_graph(
         return Graph()
     truncated = False
     if len(docs) > limit:
-        degrees = {
-            r["id"]: r["n"]
-            for r in conn.execute(
-                "SELECT id, ("
-                "  SELECT count(*) FROM link WHERE src_doc = doc.id AND target_resolved IS NOT NULL"
-                ") + ("
-                "  SELECT count(*) FROM link WHERE target_resolved = doc.id"
-                ") AS n FROM doc"
-            )
-        }
-        keep = sorted(docs, key=lambda i: (-degrees.get(i, 0), i))[:limit]
-        docs = {i: docs[i] for i in keep}
+        docs = {i: docs[i] for i in _best_connected(conn, docs, limit)}
         truncated = True
     nodes = [_node_for(r) for _, r in sorted(docs.items())]
     edges = _link_edges(conn, docs, set(docs))
     if service_hubs:
-        hub_nodes, hub_edges = _service_hubs(conn, docs)
+        hub_nodes, hub_edges = _service_hubs(conn, docs, viewer=viewer)
         nodes += hub_nodes
         edges += hub_edges
     return Graph(nodes=nodes, edges=edges, truncated=truncated)
@@ -352,14 +350,16 @@ def related(
             (doc_id, doc_id),
         )
     ]
+    own, own_params = visible_edge_sql(conn, viewer, "own")
+    edge, edge_params = visible_edge_sql(conn, viewer, "se")
     sib_ids = [
         r["doc"]
         for r in conn.execute(
-            # 同侪只按由公共文档撑着的服务算（R6a）
+            # 两头的边都得看得见，这篇自己连到服务的那条也算
             "SELECT DISTINCT se.doc FROM service_edge se WHERE se.service IN "
-            "(SELECT service FROM service_edge WHERE doc = ?) AND se.doc <> ? "
-            f"AND {public_service_sql('se.service')}",
-            (doc_id, doc_id),
+            f"(SELECT own.service FROM service_edge own WHERE own.doc = ? AND {own}) AND se.doc <> ? "
+            f"AND {edge}",
+            (doc_id, *own_params, doc_id, *edge_params),
         )
     ]
     return {

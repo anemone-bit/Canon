@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import datetime
+import json
 import sqlite3
 from dataclasses import dataclass
 
+from canon.core.db import META_SKIPPED, get_meta
 from canon.core.layout import Layout, is_guide, layout_of
 from canon.core.provenance import STALE_DAYS
+from canon.core.scopes import dir_for_path
 from canon.identity.access import Viewer
 from canon.query.docs import scope_clause
 
@@ -29,6 +32,8 @@ class MissingFrontmatterRow:
     path: str
     zone: str
     reason: str
+    #: 索引里有没有它：没收进来的没有页面，界面上不能给链接
+    indexed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,12 +72,16 @@ def _is_ignored_target(layout: Layout, raw: str) -> bool:
 def broken_links(
     conn: sqlite3.Connection,
     viewer: Viewer | None = None,
+    *,
+    doc_id: int | None = None,
 ) -> list[BrokenLinkRow]:
-    """既没解析到文档、也没解析到附件的链接。"""
+    """既没解析到文档、也没解析到附件的链接。给了 ``doc_id`` 就只看这一篇里的。"""
     scope = _scope(conn, viewer)
     if scope is None:
         return []
     clause, params = scope
+    if doc_id is not None:
+        clause, params = f"{clause} AND l.src_doc = ?", [*params, doc_id]
     rows = conn.execute(
         "SELECT d.path, d.title, l.target_raw, l.form, l.line "
         "FROM link l JOIN doc d ON d.id = l.src_doc "
@@ -93,7 +102,10 @@ def missing_frontmatter(
     conn: sqlite3.Connection,
     viewer: Viewer | None = None,
 ) -> list[MissingFrontmatterRow]:
-    """frontmatter 解析不了的，加上规范要求了必填字段却整个没写的。规范没要求，没写就不算毛病。"""
+    """frontmatter 解析不了的，加上规范要求了必填字段却整个没写的。规范没要求，没写就不算毛病。
+
+    没能收进索引的文件也列在这里（索引器记下的，见 ``META_SKIPPED``）：它们在站上别处都看不到。
+    """
     scope = _scope(conn, viewer)
     if scope is None:
         return []
@@ -109,13 +121,25 @@ def missing_frontmatter(
         ).fetchall()
         if not is_guide(r["path"]) and (r["fm_error"] or layout.required_for(r["path"]))
     ]
+    skipped = dict(json.loads(get_meta(conn, META_SKIPPED) or "[]"))
+
+    def indexed(path: str) -> bool:
+        # 暂时读不了的那篇还留着上一版，页面照样打得开
+        return conn.execute("SELECT 1 FROM doc WHERE path = ? AND visibility = 'public'", (path,)).fetchone() is not None
+
     return [
+        MissingFrontmatterRow(path, layout.zone_for(path), reason, indexed(path))
+        for path, reason in skipped.items()
+        if viewer is None or viewer.can_see_dir(dir_for_path(path))
+    ] + [
         MissingFrontmatterRow(
             r["path"],
             r["zone"],
             "缺失" if not r["fm_present"] else f"YAML 解析失败: {r['fm_error']}",
+            True,
         )
         for r in rows
+        if r["path"] not in skipped
     ]
 
 

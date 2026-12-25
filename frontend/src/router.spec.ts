@@ -201,6 +201,18 @@ describe('路由守卫：写回开关', () => {
   })
 })
 
+describe('路由守卫：登录页', () => {
+  it('登录着的人进不去，送回首页；正在登出的放行（会话随后才断）', async () => {
+    signIn()
+    await router.push('/search')
+    await router.push('/login')
+    expect(router.currentRoute.value.name).toBe('home')
+    useSession().leaving = true
+    await router.push('/login')
+    expect(router.currentRoute.value.name).toBe('login')
+  })
+})
+
 describe('路由守卫：角标重取与提案表单', () => {
   beforeEach(async () => {
     signIn({ can_write_any: true })

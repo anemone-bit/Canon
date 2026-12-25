@@ -91,6 +91,7 @@ def create_user(
         raise ValueError(f"用户名不能以 {SIGN_PREFIX} 开头（这个前缀留给机器人）")
     if get_user(conn, username) is not None:
         raise UserExists(username)
+    _known_roles(conn, roles)  # 先查再建：连接是自动提交的，建完号才发现角色拼错，会留下一个没人知道密码的账号
     conn.execute(
         "INSERT INTO user (username, display_name, password_hash, status, created_by, created_at) "
         "VALUES (?,?,?,'active',?,?)",
@@ -126,21 +127,25 @@ def list_users(conn: sqlite3.Connection) -> list[User]:
     ]
 
 
-def set_roles(conn: sqlite3.Connection, username: str, roles: Sequence[str]) -> None:
-    """覆盖式设置角色。
+def _known_roles(conn: sqlite3.Connection, roles: Sequence[str]) -> list[str]:
+    """去掉空白的角色名；有 ``role`` 表里没有的就抛 ``UnknownRole``。
 
-    只认 ``role`` 表里存在的角色：拼错一个字既不会报错也不会生效，
-    那种「明明给了权限却看不见」的问题最难查。
+    拼错一个字既不会报错也不会生效，那种「明明给了权限却看不见」的问题最难查。
     """
     from canon.identity.access import UnknownRole, role_names
 
+    wanted = [r.strip() for r in roles if r and r.strip()]
+    unknown = set(wanted) - set(role_names(conn))
+    if unknown:
+        raise UnknownRole(", ".join(sorted(unknown)))
+    return wanted
+
+
+def set_roles(conn: sqlite3.Connection, username: str, roles: Sequence[str]) -> None:
+    """覆盖式设置角色。只认 ``role`` 表里存在的，见 ``_known_roles``。"""
     if get_user(conn, username) is None:
         raise UnknownUser(username)
-    wanted = [r.strip() for r in roles if r and r.strip()]
-    known = set(role_names(conn))
-    unknown = [r for r in wanted if r not in known]
-    if unknown:
-        raise UnknownRole(", ".join(sorted(set(unknown))))
+    wanted = _known_roles(conn, roles)
     conn.execute("DELETE FROM user_role WHERE username = ?", (username,))
     conn.executemany(
         "INSERT OR IGNORE INTO user_role (username, role) VALUES (?, ?)",
@@ -214,8 +219,7 @@ def authenticate(conn: sqlite3.Connection, username: str, password: str) -> User
     from canon.identity.auth import verify_password
 
     row = conn.execute("SELECT * FROM user WHERE username = ?", (username,)).fetchone()
-    if row is None or row["status"] != "active":
-        return None
-    if not verify_password(row["password_hash"], password):
+    usable = row is not None and row["status"] == "active" and row["password_hash"] != NO_PASSWORD
+    if not verify_password(row["password_hash"] if usable else None, password):
         return None
     return _row_to_user(conn, row)

@@ -278,6 +278,21 @@ describe('技能列表：勾选与复制安装提示词', () => {
     expect(w.get('.actionbar [role="alert"]').text()).toContain('浏览器不让写剪贴板')
     expect(useToast().items).toEqual([])
   })
+
+  it('顺带接入时复制不了：接入 token 已经重签、只此一份，整段摆出来让人手动复制', async () => {
+    quickstartToken.mockResolvedValue({ secret: 'canon_tok_123', name: '一键接入', rotated: true })
+    skillInstallPrompt.mockResolvedValue({ prompt: 'INSTALL-PROMPT', expires_at: 'x', items: [] })
+    writeText.mockRejectedValueOnce(new Error('denied'))
+    document.execCommand = vi.fn().mockReturnValue(false)
+    const { w } = await mountView(payload({ connected_hint: false }))
+    await rows(w)[0].get('input[type="checkbox"]').setValue(true)
+    await buttonByText(w, '复制安装提示词')!.trigger('click')
+    await flushPromises()
+    const field = w.get('.actionbar textarea').element as HTMLTextAreaElement
+    expect(field.readOnly).toBe(true)
+    expect(field.value).toContain('canon_tok_123')
+    expect(field.value).toContain('INSTALL-PROMPT')
+  })
 })
 
 describe('技能列表：我上传的', () => {

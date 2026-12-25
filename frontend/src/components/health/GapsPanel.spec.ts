@@ -768,3 +768,25 @@ describe('用户报的缺失', () => {
     expect(w.find('tr[data-gap="1"]').exists()).toBe(true)
   })
 })
+
+describe('长清单与没亮出来的时候', () => {
+  const many = (n: number) => Array.from({ length: n }, (_, i) => ({ target: `缺的${i + 1}`, count: 1, sources: [] }))
+
+  it('没亮出来：不画清单，数字照报；亮出来才画', async () => {
+    missingTargets.mockResolvedValue({ items: many(30) })
+    const w = await mountPanel({ active: false })
+    expect(w.findAll('tr')).toHaveLength(0)
+    expect(lastCount(w)).toBeGreaterThanOrEqual(30)
+    await w.setProps({ active: true })
+    await flushPromises()
+    expect(col(w, 'targets').findAll('tbody tr')).toHaveLength(30)
+  })
+
+  it('被引用的不存在文档很多：先画 100 行，点「显示更多」再加', async () => {
+    missingTargets.mockResolvedValue({ items: many(130) })
+    const w = await mountPanel()
+    expect(col(w, 'targets').findAll('tbody tr')).toHaveLength(100)
+    await btn(col(w, 'targets'), '显示更多（还有 30 条）').trigger('click')
+    expect(col(w, 'targets').findAll('tbody tr')).toHaveLength(130)
+  })
+})

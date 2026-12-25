@@ -14,6 +14,7 @@ from canon.gitserve.bootstrap import bootstrap
 from canon.identity.access import SINGLE_USER_VIEWER, viewer_from_db
 from canon.identity.users import authenticate
 from canon.indexing.indexer import Indexer
+from canon.indexing.watch import start as start_watch
 from canon.query.health import broken_links, missing_frontmatter, stale_docs
 from canon.writeback import readiness
 from canon.writeback.gates import GateItem, run_changeset_gates
@@ -101,6 +102,16 @@ def test_a_lost_working_copy_comes_back_from_the_remote(env):
     assert (env.root / "新的一篇.md").is_file(), "从远端恢复，不另起一份"
 
 
+@pytest.mark.parametrize("extra", [{}, {"CANON_BARE_REPO": "data/kb.git"}], ids=["本机", "容器"])
+def test_editing_stays_on_after_the_working_copy_is_lost(env, tmp_path, extra):
+    extra = {k: str(tmp_path / v) for k, v in extra.items()}
+    bootstrap(env(**extra))
+    assert env(**extra).writeback_enabled is True
+    env.root.rename(env.root.with_name("弄丢了"))
+    bootstrap(env(**extra))
+    assert env(**extra).writeback_enabled is True, "还是 canon 建的那个库，不能悄悄变成只读"
+
+
 # ── canon init ───────────────────────────────────────────────────
 
 
@@ -126,6 +137,25 @@ def test_init_keeps_an_existing_repository_and_its_remote(env, tmp_path, capsys)
     assert git(env.root, "rev-parse", "HEAD") == head
     assert git(env.root, "remote", "get-url", "origin").strip() == "https://git.example.com/team/kb.git"
     assert not (tmp_path / "kb.git").exists()
+
+
+def test_init_starts_over_after_the_first_push_is_refused(env, tmp_path):
+    """远端只收 main：推不上去就不算接上，再跑一次照样报错；分支改对了就能接上。"""
+    env.root.mkdir()
+    (env.root / "a.md").write_text("# a\n", encoding="utf-8")
+    git(env.root, "init", "-q", "-b", "master")
+    git(env.root, "add", "-A")
+    git(env.root, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+    bare = {"CANON_BARE_REPO": str(tmp_path / "data" / "kb.git")}
+    bootstrap(env(**bare))
+    for _ in range(2):
+        with pytest.raises(starter.StarterError, match="只收 main"):
+            starter.adopt(env(**bare))
+        assert env(**bare).writeback_enabled is False
+    git(env.root, "branch", "-m", "main")
+    starter.adopt(env(**bare))
+    assert readiness.full_check(env.root, env(**bare).maint_dir) is None
+    assert env(**bare).writeback_enabled is True
 
 
 # ── 管理员 ───────────────────────────────────────────────────────
@@ -188,7 +218,7 @@ def serve(env, monkeypatch, capsys):
 
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
     monkeypatch.setattr(worker, "start_background", lambda *a, **k: (None, None))
-    monkeypatch.setattr(watch, "start", lambda *a, **k: (None, None))
+    monkeypatch.setattr(watch, "start", lambda *a, **k: None)
 
     def run() -> str:
         capsys.readouterr()
@@ -212,6 +242,68 @@ def test_serve_on_a_plain_directory_reads_it_as_is(env, serve):
     err = serve()
     assert "1 篇" in err and "自动刷新已启动" in err and "写回 worker" not in err
     assert tree(env.root) == before
+
+
+@pytest.mark.parametrize("is_repo", [True, False], ids=["git 仓库", "普通目录"])
+def test_switching_the_directory_and_back_shows_the_right_content_each_time(env, serve, tmp_path, is_repo):
+    """同一个索引库换了个知识库目录：不能端着上一个库的内容，换回来也一样。"""
+    serve()
+    other = tmp_path / "别的库"
+    other.mkdir()
+    (other / "a.md").write_text("# a\n", encoding="utf-8")
+    if is_repo:
+        git(other, "init", "-q", "-b", "main")
+        git(other, "add", "-A")
+        git(other, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+
+    def indexed() -> list[str]:
+        conn = connect(env().db_path)
+        paths = [r["path"] for r in conn.execute("SELECT path FROM doc")]
+        conn.close()
+        return paths
+
+    env.args[1] = str(other)
+    serve()
+    assert indexed() == ["a.md"]
+    env.args[1] = str(env.root)
+    serve()
+    assert len(indexed()) >= 9
+
+
+def test_a_clean_stop_folds_the_wal_back_into_the_database(env, serve, monkeypatch):
+    """后台线程的连接没关就随进程退了，SQLite 不会替它们收 WAL；留着它，以后只覆盖 index.db 的恢复会白做。"""
+    import uvicorn
+
+    left_open = []
+
+    def run(*args, **kwargs):
+        conn = connect(env().db_path)
+        conn.execute("INSERT INTO meta (key, value) VALUES ('marker', '停机前写的')")
+        left_open.append(conn)
+
+    monkeypatch.setattr(uvicorn, "run", run)
+    serve()
+    wal = env().db_path.with_name("index.db-wal")
+    assert not wal.exists() or wal.stat().st_size == 0
+    left_open[0].close()
+
+
+def test_a_clean_stop_ends_the_watcher_before_folding_the_wal(env, serve, monkeypatch):
+    """它要是正在重建索引，占着写锁，WAL 就收不起来。"""
+    from canon.indexing import watch
+
+    env.root.mkdir()
+    (env.root / "a.md").write_text("# a\n", encoding="utf-8")
+    started, alive = [], []
+
+    def start(*args, **kwargs):
+        started.append(start_watch(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(watch, "start", start)
+    monkeypatch.setattr(cli, "_fold_wal", lambda path: alive.append(started[0][0].is_alive()))
+    serve()
+    assert alive == [False]
 
 
 def test_bootstrap_with_a_bare_repository_starts_from_the_starter(env, tmp_path):

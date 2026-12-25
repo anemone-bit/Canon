@@ -30,6 +30,7 @@ function submit() {
 
 function ask() {
   const v = text.value.trim()
+  if (!agent.accepts(v)) return
   agent.drawerOpen = true
   if (!v || !agent.ready || agent.streaming) return
   agent.start()

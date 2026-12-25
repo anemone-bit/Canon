@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 import type { RouteRecordRaw } from 'vue-router'
 
 import { canReview, writebackOn } from './lib/access'
+import { scrollAfterLoad } from './lib/scrollAfterLoad'
 import { useSession } from './stores/session'
 
 /** 视图一律懒加载：首屏只下 shell + 首页。 */
@@ -132,11 +133,8 @@ const routes: RouteRecordRaw[] = [
 export const router = createRouter({
   history: createWebHistory(),
   routes,
-  scrollBehavior(to, _from, saved) {
-    if (saved) return saved
-    if (to.hash) return { el: to.hash, top: 84 }
-    return { top: 0 }
-  },
+  scrollBehavior: (to, from, saved) =>
+    scrollAfterLoad(to, from, saved, () => router.currentRoute.value === to),
 })
 
 /**
@@ -150,7 +148,7 @@ router.beforeEach(async (to, from) => {
   const session = await store.load()
 
   if (to.meta.anon) {
-    return session ? { name: 'home' } : true
+    return session && !store.leaving ? { name: 'home' } : true
   }
   if (!session) {
     return { name: 'login', query: to.fullPath === '/' ? {} : { next: to.fullPath } }
@@ -172,4 +170,9 @@ router.beforeEach(async (to, from) => {
     return { name: 'notfound', params: { pathMatch: to.path.slice(1).split('/') }, replace: true }
   }
   return true
+})
+
+// 目录树、角标跟着会话里的索引版本走；标签页一直开着，别人的改动要靠换页时重取会话才看得到。
+router.afterEach((_to, _from, failure) => {
+  if (!failure) useSession().refreshIfOld()
 })

@@ -465,8 +465,7 @@ def recently_updated(
 def nav_docs(conn: sqlite3.Connection, *, viewer: Viewer) -> list[dict[str, Any]]:
     """侧栏要的全部可见文档，一次给完。
 
-    不分 zone、不分页、不懒加载：800 篇约 180 KB，gzip 后约 20 KB。**本应用没装压缩中间件**——
-    问答是 SSE，全局 gzip 有缓冲住流式输出的风险，装不装由部署方自己在反代上决定。
+    不分 zone、不分页、不懒加载：800 篇约 180 KB，gzip 后约 20 KB（``web.middleware.Compress`` 在压）。
 
     ``dir`` 直接给出去，树由前端建。
     """
@@ -581,21 +580,31 @@ def find_asset(conn: sqlite3.Connection, key: str, *, viewer: Viewer) -> str | N
        等于产品账号能直接下到 ``program/apis/`` 下的附件与 SQL。
        被多篇引用时**任一篇可见即可见**（与知识库"附件放主引用方镜像路径、
        其余照常引用"的约定一致）；孤儿附件因此只有全库放行的人取得到。
+
+    先按完整路径认，没有这条路径再按名字找——与 ``parse.links.build_asset_map`` 同一个顺序。
     """
     scope = scope_clause(conn, viewer)
     if scope is None:
         return None
     clause, params = scope
+    visible = (
+        "a.visibility = 'public' AND EXISTS ("
+        "  SELECT 1 FROM link l JOIN doc d ON d.id = l.src_doc "
+        f"  WHERE l.target_asset = a.id AND {clause})"
+    )
+    exact = conn.execute(
+        f"SELECT a.path FROM asset a WHERE a.path = ? AND {visible}", [key, *params]
+    ).fetchone()
+    if exact is not None:
+        return exact["path"]
     rows = conn.execute(
         "SELECT a.path, a.basename FROM asset a "
-        "WHERE a.visibility = 'public' AND EXISTS ("
-        "  SELECT 1 FROM link l JOIN doc d ON d.id = l.src_doc "
-        f"  WHERE l.target_asset = a.id AND {clause}) "
-        "ORDER BY a.path",
-        params,
+        f"WHERE (a.basename = ? OR substr(a.basename, 1, length(?) + 1) = ? || '.') AND {visible} "
+        "ORDER BY a.basename <> ?, a.path",
+        [key, key, key, *params, key],
     ).fetchall()
     for row in rows:
-        if key in (row["path"], row["basename"], row["basename"].rsplit(".", 1)[0]):
+        if key in (row["basename"], row["basename"].rsplit(".", 1)[0]):
             return row["path"]
     return None
 

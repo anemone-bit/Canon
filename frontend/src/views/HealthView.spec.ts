@@ -1,4 +1,4 @@
-import { RouterLinkStub, flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -63,10 +63,13 @@ function gap(over: Partial<GapItem>): GapItem {
   }
 }
 
+/** RouterLinkStub 画的 <a> 没有 href，聚焦不了；这里要验证焦点。 */
+const LinkStub = { props: ['to'], template: '<a :href="to"><slot /></a>' }
+
 let wrapper: VueWrapper | null = null
 
 async function mountView() {
-  wrapper = mount(HealthView, { attachTo: document.body, global: { stubs: { RouterLink: RouterLinkStub } } })
+  wrapper = mount(HealthView, { attachTo: document.body, global: { stubs: { RouterLink: LinkStub } } })
   await flushPromises()
   return wrapper
 }
@@ -279,5 +282,73 @@ describe('库健康', () => {
     const panel = w.get('#frontmatter')
     expect(panel.findAll('th').map((t) => t.text())).toEqual(['文档', '分区', '原因'])
     expect(panel.find('tbody .tile').exists()).toBe(true)
+  })
+})
+
+describe('没收进索引的文件', () => {
+  it('站上没有这一页：只写路径，不给点了是「不存在」的链接；收进来的（含不带这个字段的老后端）照常有链接', async () => {
+    route.hash = '#frontmatter'
+    health.mockResolvedValue({
+      ...payload(),
+      frontmatter: [
+        { path: 'llm/坏.md', zone: 'llm', reason: '不是 UTF-8', indexed: false },
+        { path: 'llm/a.md', zone: 'llm', reason: '缺失', indexed: true },
+        { path: 'llm/b.md', zone: 'llm', reason: '缺失' },
+      ],
+    })
+    const w = await mountView()
+    const cells = w.findAll('#frontmatter tbody tr').map((r) => r.get('td'))
+    expect(cells.map((c) => c.text())).toEqual(['llm/坏.md', 'llm/a.md', 'llm/b.md'])
+    expect(cells.map((c) => c.find('a').exists())).toEqual([false, true, true])
+  })
+})
+
+describe('长清单', () => {
+  const stale = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({ path: `llm/d${i + 1}.md`, zone: 'llm', title: `d${i + 1}`, updated: '2026-01-01', days_stale: 300 - i }))
+  const rows = (w: VueWrapper, id: string) => w.findAll(`#${id} tbody tr`)
+
+  it('只画眼前这张页签：别的清单再长也不进页面，切过去才画', async () => {
+    health.mockResolvedValue({ ...payload(), stale: stale(740) })
+    const w = await mountView()
+    // 页签指着的面板都在（aria-controls 不悬空），里面是空的
+    expect(w.find('#stale').exists()).toBe(true)
+    expect(w.findAll('tr')).toHaveLength(0)
+    expect(w.find('#orphan').text()).toBe('')
+    await tabs(w)[3].trigger('click')
+    expect(rows(w, 'orphan')).toHaveLength(2)
+    expect(rows(w, 'stale')).toHaveLength(0)
+  })
+
+  it('先画 100 行，「显示更多」再加 100 行，说清还有多少；焦点落在新加的第一行上', async () => {
+    route.hash = '#stale'
+    health.mockResolvedValue({ ...payload(), stale: stale(230) })
+    const w = await mountView()
+    expect(rows(w, 'stale')).toHaveLength(100)
+    const more = () => w.find('#stale .morerows button')
+    expect(more().text()).toBe('显示更多（还有 130 条）')
+    await more().trigger('click')
+    await nextTick()
+    expect(rows(w, 'stale')).toHaveLength(200)
+    expect(more().text()).toBe('显示更多（还有 30 条）')
+    expect(document.activeElement).toBe(rows(w, 'stale')[100].get('a').element)
+    await more().trigger('click')
+    await nextTick()
+    expect(rows(w, 'stale')).toHaveLength(230)
+    expect(more().exists()).toBe(false)
+    // 卡上的数字一直是总数
+    expect(tabs(w)[2].get('.n').text()).toBe('230')
+  })
+
+  it('100 行以内：没有这颗按钮；展开过的清单切走再切回来还展开着', async () => {
+    health.mockResolvedValue({ ...payload(), stale: stale(150) })
+    const w = await mountView()
+    await tabs(w)[3].trigger('click')
+    expect(w.find('#orphan .morerows').exists()).toBe(false)
+    await tabs(w)[2].trigger('click')
+    await w.get('#stale .morerows button').trigger('click')
+    await tabs(w)[0].trigger('click')
+    await tabs(w)[2].trigger('click')
+    expect(rows(w, 'stale')).toHaveLength(150)
   })
 })

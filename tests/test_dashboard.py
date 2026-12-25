@@ -9,7 +9,6 @@ import pytest
 
 from canon.identity.access import Viewer
 from canon.parse.tags import rebuild_tags
-from canon.parse.terms import rebuild_terms
 from canon.query.dashboard import (
     activity_timeline,
     overview,
@@ -27,7 +26,7 @@ BLIND = Viewer(user_id=None, roles=("reader",), scopes=(("reader", ()),))
 
 @pytest.fixture
 def board(indexed_mini):
-    """索引好、并且把两张派生表也建好的连接。"""
+    """索引好、又给两篇补了标签的连接。"""
     conn, _ = indexed_mini
     conn.execute(
         "UPDATE doc SET frontmatter = ? WHERE path = ?",
@@ -38,7 +37,6 @@ def board(indexed_mini):
         (json.dumps({"tags": ["team/prd"]}), "requirements/PRD/REQ-1-示例-PRD.md"),
     )
     rebuild_tags(conn, "public")
-    rebuild_terms(conn, "public")
     return conn
 
 

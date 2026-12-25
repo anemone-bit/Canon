@@ -297,9 +297,14 @@ def render_document(body: str, resolver: Resolver | None = None) -> str:
     代码围栏，比在 HTML 上事后切分可靠得多。
     """
     md = _make_md(resolver or NullResolver())
+    # 引用式链接（``[字][api]``）的定义多半集中写在文末，别的小节里看不到：先整篇收齐，各节共用。
+    # 定义在分块这一步就认出来了，不必整篇多渲染一遍；没有 ``]:`` 就没有定义
+    env: dict = {}
+    if "]:" in body:
+        md.block.parse(body, md, env, [])
     parts: list[str] = []
     for sec in split_sections(body):
-        chunk = md.render(sec.text)
+        chunk = md.render(sec.text, env)
         if sec.heading and is_unverified_heading(sec.heading):
             parts.append(
                 '<section class="unverified">'

@@ -15,10 +15,10 @@ from canon.core.audit import CST, recent
 from canon.core.config import WRITEBACK_OFF, Settings
 from canon.core.db import connect
 from canon.core.version import content_version
-from canon.identity.access import viewer_for
+from canon.identity.access import set_role_write_scopes, viewer_for, viewer_from_db
 from canon.identity.users import create_user
 from canon.indexing.gitsync import head_sha
-from canon.writeback import direct, readiness
+from canon.writeback import contributions, direct, readiness
 
 WRITES = {"dev": (("program", True), ("business_documentation", True), ("llm", True))}
 LISI = viewer_for("lisi", ["dev"], write_allowed=True, write_rules=WRITES)
@@ -354,6 +354,21 @@ def test_write_kb_refuses_paths_before_touching_the_disk(kb, directory, filename
 
 
 # ── fix round 1 minors ───────────────────────────────────────────
+
+
+def test_a_todo_is_closed_even_when_the_first_line_of_the_message_is_very_long(kb):
+    """message 第一行会当作修复备注，备注的上限比 message 小：截断，不能落库之后才报错。"""
+    create_user(kb.conn, "zhangsan", "pw-123456", roles=["qa"])
+    set_role_write_scopes(kb.conn, "dev", [("program", True)])
+    c = contributions.submit(
+        kb.conn, kb.settings, viewer_from_db(kb.conn, "zhangsan"),
+        type="error", description="标题少了中文名", basename="crm-Customer",
+    )
+    lisi = viewer_from_db(kb.conn, "lisi", write_allowed=True)
+    contributions.send_to_todo(kb.conn, kb.settings, lisi, c.id)
+    out = _write(kb, [_edit(kb)], viewer=lisi, message="改" * (contributions.DESCRIPTION_MAX + 400), todo_id=c.id)
+    assert out["ok"] is True and out["todo"] == {"id": c.id, "status": "fixed"}
+    assert contributions.get(kb.conn, c.id).commit_sha == head_sha(kb.repo)
 
 
 def test_create_refuses_an_uppercase_md_suffix(kb):

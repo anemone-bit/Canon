@@ -6,6 +6,8 @@
  * 标题和片段里的 `<`、`&` 都按原样当文字显示，库内容与用户输入都不会被当成标签。
  */
 
+import { cleanSnippet } from './snippetText'
+
 export interface Segment {
   text: string
   hit: boolean
@@ -46,20 +48,9 @@ export function highlight(text: string, terms: readonly string[]): Segment[] {
 }
 
 /**
- * 片段里成对的反引号渲染成行内 code。落单的那个原样留着：片段是后端从
- * 正文里截出来的，截断处可能正好切掉了另一半。
+ * 片段分成行内 code 与普通文字，各自标出命中。先洗掉 Markdown 记号（lib/snippetText.ts）再找词：
+ * `**退**款` 洗过才是一个「退款」。落单的反引号原样留着——片段可能正好截在代码中间。
  */
 export function snippetParts(snippet: string, terms: readonly string[]): SnippetPart[] {
-  const parts: SnippetPart[] = []
-  let last = 0
-  for (const m of snippet.matchAll(/`([^`\n]+)`/g)) {
-    const at = m.index ?? 0
-    if (at > last) parts.push({ code: false, segments: highlight(snippet.slice(last, at), terms) })
-    parts.push({ code: true, segments: highlight(m[1], terms) })
-    last = at + m[0].length
-  }
-  if (last < snippet.length) {
-    parts.push({ code: false, segments: highlight(snippet.slice(last), terms) })
-  }
-  return parts
+  return cleanSnippet(snippet).map((p) => ({ code: p.code, segments: highlight(p.text, terms) }))
 }

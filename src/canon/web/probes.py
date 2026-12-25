@@ -48,7 +48,7 @@ def quiet_probe_logs() -> None:
 
 
 @router.get("/healthz/live")
-def live() -> dict[str, bool]:
+async def live() -> dict[str, bool]:  # async：不进线程池。池子被占满时进程还活着，别让 k8s 当成死了去重启
     return {"ok": True}
 
 

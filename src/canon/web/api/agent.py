@@ -10,13 +10,15 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import asdict, is_dataclass
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from canon.agent import chat
@@ -31,6 +33,10 @@ router = APIRouter(prefix="/api/agent", tags=["agent"])
 
 MAX_HISTORY = 200
 MAX_TEXT = 20_000
+#: 同时在答的上限：全站 / 每人。一个回答从头到尾占着一条工作线程，等模型吐字时也占着，而网页、检索、MCP
+#: 用的是同一池 40 条——模型端一卡住，不设上限就会把池子占满，全站跟着没有响应。
+MAX_ANSWERS = 16
+MAX_ANSWERS_PER_USER = 3
 #: 使用日志里「用户中途关掉了」的结束方式（流没走到 done 就被关）
 INTERRUPTED = "中断"
 
@@ -55,14 +61,15 @@ class HistoryItem(BaseModel):
     """
 
     role: Literal["user", "assistant", "tool"]
-    content: str = Field(default="", max_length=MAX_TEXT)
+    content: str = ""
     tool: str | None = None
     tool_call_id: str | None = None
     args: dict[str, Any] | None = None
 
 
 class AskRequest(BaseModel):
-    messages: list[HistoryItem] = Field(min_length=1, max_length=MAX_HISTORY)
+    # 上限在 _too_long 里查：校验器自带的 422 是一个列表，前端给不出人看得懂的原因
+    messages: list[HistoryItem] = Field(min_length=1)
     doc_context: str | None = Field(default=None, max_length=200)
 
 
@@ -82,10 +89,66 @@ def status(settings: SettingsDep, viewer: ApiViewerDep) -> dict[str, Any]:
     return {"ready": True, "missing": [], **llm.redacted()}
 
 
+def _too_long(messages: list[HistoryItem]) -> str | None:
+    if len(messages) > MAX_HISTORY:
+        return f"这段对话太长了（超过 {MAX_HISTORY} 条），请点「新会话」重新开一段再问"
+    if any(len(m.content) > MAX_TEXT for m in messages):
+        return f"有一条消息超过 {MAX_TEXT} 字，请点「新会话」，缩短后再问"
+    return None
+
+
+_answering: Counter[str | None] = Counter()
+_answering_lock = threading.Lock()
+
+
+def _take_place(user: str | None) -> str | None:
+    """占一个位置；占不到就返回给提问人看的原因。"""
+    with _answering_lock:
+        if _answering[user] >= MAX_ANSWERS_PER_USER:
+            return f"你还有 {MAX_ANSWERS_PER_USER} 个回答没结束（刚停掉的也要等模型收尾），请稍后再问"
+        if _answering.total() >= MAX_ANSWERS:
+            return "现在同时提问的人太多，请稍后再问"
+        _answering[user] += 1
+        return None
+
+
+def _leave_place(user: str | None) -> None:
+    with _answering_lock:
+        _answering[user] -= 1
+        if not _answering[user]:
+            del _answering[user]
+
+
+class _Answer(StreamingResponse):
+    """占到位置才开始流，占不到回 429。
+
+    占和还都在这一个协程里：答完、出错、对方中途挂断、一个字都没来得及发，都从 ``finally`` 走。写在
+    ``_events`` 的 ``finally`` 里不行——没开始过的生成器，它的 ``finally`` 不会跑。对方挂断时线程可能还卡在
+    模型那边，这里要等它回来才算完，所以位置和线程是一起还的。
+    """
+
+    def __init__(self, user: str | None, content: Iterator[str], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self.user = user
+
+    async def __call__(self, scope, receive, send) -> None:
+        full = _take_place(self.user)
+        if full is not None:
+            await JSONResponse({"detail": full}, status_code=429)(scope, receive, send)
+            return
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _leave_place(self.user)
+
+
 @router.post("/ask")
 def ask(
     request: Request, payload: AskRequest, settings: SettingsDep, viewer: ApiViewerDep
 ) -> StreamingResponse:
+    too_long = _too_long(payload.messages)
+    if too_long:
+        raise HTTPException(status_code=422, detail=too_long)
     if settings.llm is None:
         raise HTTPException(
             status_code=503,
@@ -93,7 +156,8 @@ def ask(
         )
     history = [item.model_dump() for item in payload.messages]
     ip = request.client.host if request.client else ""
-    return StreamingResponse(
+    return _Answer(
+        viewer.user_id,
         _events(settings, viewer, history, payload.doc_context, ip=ip),
         media_type="text/event-stream",
         headers={

@@ -48,6 +48,11 @@ export const useFeedback = defineStore('feedback', () => {
     last.value = null
   }
 
+  function reset() {
+    close()
+    docs.value = {}
+  }
+
   async function load(basename: string): Promise<void> {
     try {
       const out = await api.docContributions(basename)
@@ -67,5 +72,5 @@ export const useFeedback = defineStore('feedback', () => {
     return docs.value[basename]?.can_write
   }
 
-  return { request, docs, noteSelection, ask, close, load, openFor, canWriteFor }
+  return { request, docs, noteSelection, ask, close, reset, load, openFor, canWriteFor }
 })

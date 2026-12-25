@@ -316,6 +316,33 @@ def test_a_read_only_token_cannot_mint_a_writable_one(make_account, login, live_
     assert names == ["ro"]
 
 
+@pytest.mark.parametrize("can_write", [False, True])
+def test_a_token_can_neither_issue_nor_revoke_tokens(make_account, login, live_app, can_write):
+    """token 泄露后，拿到的人不能再给自己签一枚（主人吊销了原来那枚也没用），也不能把主人的全吊销。
+    admin 的可写 token 不在此列：它能走管理接口，见 ``test_who_can_hand_out_write_access``。"""
+    from canon.core.db import connect, init_schema
+    from canon.identity.auth import issue_api_token
+
+    make_account("lisi", ["dev"])
+    _grant(live_app, "dev", [("program", True)])
+    c = connect(live_app.db)
+    init_schema(c)
+    leaked = issue_api_token(c, "lisi", "leaked", can_write=can_write)
+    c.close()
+    thief, headers = live_app(), {"Authorization": f"Bearer {leaked}"}
+    before = login("lisi").get("/api/tokens").json()["tokens"]
+
+    for r in (
+        thief.post("/api/tokens", json={"name": "x"}, headers=headers),
+        thief.post("/api/tokens/quickstart", headers=headers),
+        thief.delete(f"/api/tokens/{before[0]['hash']}", headers=headers),
+    ):
+        assert r.status_code == 403 and "网页登录" in r.json()["detail"]
+    listed = thief.get("/api/tokens", headers=headers)
+    assert listed.status_code == 200, "只看列表照旧"
+    assert [t["name"] for t in listed.json()["tokens"]] == ["leaked"]
+
+
 def test_quickstart_can_issue_a_writable_token_for_a_writer(make_account, login, live_app):
     make_account("lisi", ["dev"])
     _grant(live_app, "dev", [("program", True)])
@@ -379,15 +406,15 @@ def _expected(endpoint, actor, credential):
         if not writable:
             return 403
         return 201 if endpoint == "admin_issue" else 200
-    return 201 if (actor != "nogrant" and writable) else 403
+    return 201 if (actor != "nogrant" and credential == "session") else 403
 
 
 @pytest.mark.parametrize("credential", CREDENTIALS)
 @pytest.mark.parametrize("actor", sorted(ACTORS))
 @pytest.mark.parametrize("endpoint", ENDPOINTS)
 def test_who_can_hand_out_write_access(live_app, make_account, login, endpoint, actor, credential):
-    """只有「这一次请求本身可写」（网页会话或可写 token）且自己有写权限的人，才能签可写 token；
-    只有可写请求的 admin 才能代签可写 token、改写权限规则。被拒时一枚都不发、规则一条不动。"""
+    """给自己签只认网页会话，而且自己得有写权限；只有可写请求（网页会话或可写 token）的 admin
+    才能代签可写 token、改写权限规则。被拒时一枚都不发、规则一条不动。"""
     from canon.core.db import connect, init_schema
     from canon.identity.access import load_role_write_scopes
     from canon.identity.auth import issue_api_token

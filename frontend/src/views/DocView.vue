@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { Link2, List, MessageCircle, MessageSquareWarning, Waypoints, X } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import AsyncBlock from '../components/AsyncBlock.vue'
 import BaselineCard from '../components/BaselineCard.vue'
@@ -28,6 +28,7 @@ import { useSession } from '../stores/session'
 import type { DocDetail, DocSummary, RelatedDocs } from '../types'
 
 const route = useRoute()
+const router = useRouter()
 const store = useSession()
 const agent = useAgent()
 const basename = computed(() => String(route.params.basename ?? ''))
@@ -62,6 +63,18 @@ const outline = computed(() => {
   const all = doc.value?.sections ?? []
   const rest = stripped.value.droppedH1 && all[0]?.level === 1 ? all.slice(1) : all
   return outlineFor(rest)
+})
+
+/**
+ * 问答的出处链接，# 后面是标题原文；正文里的 id 是后端压过标点、空格的那个。不在这里照算一遍压法，
+ * 拿原文到本篇的小节里对，对上了就把地址换成真正的锚点，路由会接着滚过去。
+ */
+watch([doc, () => route.hash], () => {
+  const want = route.hash.slice(1)
+  const sections = doc.value?.sections ?? []
+  if (loading.value || !want || sections.some((s) => s.anchor === want)) return
+  const hit = sections.find((s) => plainHeading(s.heading) === plainHeading(want))
+  if (hit) void router.replace({ query: route.query, hash: `#${hit.anchor}` })
 })
 
 // ── 划词反馈 ──
@@ -605,6 +618,8 @@ onBeforeUnmount(() => {
 }
 .rail :deep(.segbtn) {
   flex: 1;
+  padding: 0;
+  white-space: nowrap;
 }
 
 .rellist {

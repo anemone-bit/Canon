@@ -72,6 +72,14 @@ def test_duplicate_username_is_422_not_a_crash(make_account, login):
     assert c.post("/api/admin/users", json=payload).status_code == 422
 
 
+def test_creating_a_user_with_an_unknown_role_is_422_and_creates_nobody(make_account, login):
+    make_account("boss", ["admin"])
+    c = login("boss")
+    r = c.post("/api/admin/users", json={"username": "newbie", "password": "hunter2222", "roles": ["edtor"]})
+    assert r.status_code == 422 and "edtor" in r.json()["detail"]
+    assert "newbie" not in [u["username"] for u in c.get("/api/admin/users").json()["users"]]
+
+
 def test_changing_roles_changes_what_that_user_sees(live_app, make_account, login):
     make_account("boss", ["admin"])
     make_account("u", ["product"])

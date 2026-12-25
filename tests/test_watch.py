@@ -8,6 +8,7 @@ import pytest
 
 from canon.core.config import Settings
 from canon.core.db import connect, init_schema
+from canon.indexing.gitsync import head_sha
 from canon.indexing.watch import Watcher
 from canon.writeback.sync import reindex
 
@@ -77,3 +78,62 @@ def test_a_commit_that_is_already_indexed_is_not_rebuilt(git_kb, tmp_path):
     watcher.tick()
     assert watcher.tick() is True, "工作树里有没提交的改动：照磁盘上的重建"
     conn.close()
+
+
+def test_looking_at_the_users_repository_does_not_touch_it(git_kb, tmp_path):
+    """git status 会顺手把文件时间写回 .git/index。用户自己的仓库只读接入，连这个也不能动。"""
+    repo, _ = git_kb
+    settings = Settings(kb_root=repo, db_path=tmp_path / "i.db")
+    conn = connect(settings.db_path)
+    init_schema(conn)
+    reindex(conn, repo, head_sha(repo))
+    conn.close()
+    doc = next(repo.rglob("*.md"))
+    os.utime(doc, (1, 1))
+    index = repo / ".git" / "index"
+    before = index.read_bytes()
+    watcher = Watcher(settings)
+    watcher.tick()
+    assert watcher.tick() is False, "内容没变，不用重建"
+    assert index.read_bytes() == before
+
+
+@pytest.fixture
+def locked(monkeypatch):
+    """这些名字的文件打得开、读不出内容，像被别的程序锁着那样。"""
+    import canon.indexing.indexer as indexer_mod
+
+    held: set[str] = set()
+    real = indexer_mod._read
+
+    def read(file):
+        if file.name in held:
+            raise PermissionError(13, "被占用")
+        return real(file)
+
+    monkeypatch.setattr(indexer_mod, "_read", read)
+    return held
+
+
+def test_a_document_that_could_not_be_read_is_retried(site, locked):
+    """存盘那一刻被别的程序占着：文件之后不会再变，得自己记着，能读了就补上；一直读不了也不能反复重建。"""
+    settings, conn, watcher = site
+    locked.add("a.md")
+    (settings.kb_root / "b.md").write_text("# b\n", encoding="utf-8")
+    watcher.tick()
+    assert watcher.tick() is True and names(conn) == {"b"}
+    assert [watcher.tick(), watcher.tick()] == [False, False]
+    locked.clear()
+    assert watcher.tick() is True and names(conn) == {"a", "b"}
+    assert watcher.tick() is False
+
+
+def test_a_restart_still_retries_what_could_not_be_read(site, locked):
+    settings, conn, watcher = site
+    locked.add("a.md")
+    watcher.tick()
+    assert watcher.tick() is True and names(conn) == set()
+    locked.clear()
+    again = Watcher(settings)
+    assert [again.tick(), again.tick(), again.tick()] == [False, True, False]
+    assert names(conn) == {"a"}

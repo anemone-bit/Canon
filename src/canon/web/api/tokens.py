@@ -5,7 +5,10 @@
 - **明文只在签发那一刻返回一次**，之后库里只有 sha256，谁都换不回来；
 - 上限 ``MAX_API_TOKENS`` 个**有效** token，吊销一个就腾出一个位置；
 - 只能动自己的。别人的 token 连"存在与否"都问不出来——查不到就是 404，
-  不是 403，与 zone 硬墙同一口径。
+  不是 403，与 zone 硬墙同一口径；
+- 签发与吊销只认**网页会话**，拿 token 来一律 403：token 泄露后，拿到的人不能再给自己签一枚
+  （主人吊销了原来那枚也没用），也不能把主人的全吊销。看列表不限。
+  **例外是 admin 的可写 token**：它能走 ``/api/admin``，给任何人签发、吊销，也能建账号、改口令。
 
 token 继承的是签发者**当下**的角色，不是签发时的快照；停号会立刻
 让它失效（``resolve_api_token`` 在解析这一层就查 ``user.status``）。
@@ -15,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from canon.core import audit
@@ -30,15 +33,14 @@ from canon.identity.auth import (
 )
 from canon.skills import prompt as skill_prompt
 from canon.skills import store as skill_store
-from canon.web.deps import ApiViewerDep, ConnDep, SettingsDep
+from canon.web.deps import ApiViewerDep, ConnDep, PrincipalDep, SettingsDep
 
 router = APIRouter(prefix="/api/tokens", tags=["tokens"])
 
 
 class TokenRequest(BaseModel):
     name: str = Field(default="", max_length=64)
-    #: 允许写入。只有这一次请求本身能写点什么（网页会话或可写 token，
-    #: 且这个人有写权限）时才收。
+    #: 允许写入。这个人自己有写权限才收。
     can_write: bool = False
 
 
@@ -46,11 +48,21 @@ class QuickstartRequest(BaseModel):
     can_write: bool = False
 
 
-NO_WRITE_GRANT = "你没有任何目录的写权限（或正在用只读 token），不能签可写 token"
+NEED_SESSION = "签发和吊销 token 要网页登录：token 是给工具用的，不能用来管理 token"
+NO_WRITE_GRANT = "你没有任何目录的写权限，不能签可写 token"
+
+
+def _require_session(principal: PrincipalDep) -> None:
+    if principal.via != "session":
+        raise HTTPException(status_code=403, detail=NEED_SESSION)
+
+
+#: 改动类端点一律挂上（理由见模块说明）
+SESSION_ONLY = [Depends(_require_session)]
 
 
 def _check_can_write(viewer, wanted: bool) -> None:
-    """要可写 token 的人，这一次请求自己必须能写——否则只读 token 能给自己签一枚可写的。"""
+    """要可写 token 的人，自己得有写权限。"""
     if wanted and not viewer.can_write_any:
         raise HTTPException(status_code=403, detail=NO_WRITE_GRANT)
 
@@ -81,7 +93,7 @@ def my_tokens(conn: ConnDep, viewer: ApiViewerDep) -> dict[str, Any]:
     return _payload(conn, viewer.user_id or "")
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=SESSION_ONLY)
 def issue(conn: ConnDep, viewer: ApiViewerDep, body: TokenRequest) -> dict[str, Any]:
     username = viewer.user_id or ""
     _check_can_write(viewer, body.can_write)
@@ -106,7 +118,7 @@ def issue(conn: ConnDep, viewer: ApiViewerDep, body: TokenRequest) -> dict[str, 
     return {"secret": plain, **_payload(conn, username)}
 
 
-@router.delete("/{token_hash}", status_code=204)
+@router.delete("/{token_hash}", status_code=204, dependencies=SESSION_ONLY)
 def revoke(conn: ConnDep, viewer: ApiViewerDep, token_hash: str) -> None:
     username = viewer.user_id or ""
     if not revoke_api_token(conn, token_hash, username=username):
@@ -150,7 +162,7 @@ def _companion_skill(conn, viewer, settings, request: Request) -> str | None:
     return text
 
 
-@router.post("/quickstart", status_code=201)
+@router.post("/quickstart", status_code=201, dependencies=SESSION_ONLY)
 def quickstart(
     request: Request,
     conn: ConnDep,

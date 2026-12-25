@@ -26,14 +26,17 @@ from __future__ import annotations
 
 import datetime
 import json
+import logging
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from canon.core import audit
 from canon.core.audit import CST, now_iso
 from canon.core.config import triage_on
+from canon.core.db import rebuild_transaction
 from canon.core.scopes import ROOT, dir_for_path
 from canon.core.layout import Layout, layout_of
 from canon.core.zones import BadPath, normalize_dir
@@ -41,6 +44,8 @@ from canon.identity.access import Viewer
 from canon.query.docs import get_doc
 from canon.writeback.gates import never_writable
 from canon.writeback.proposals import normalize_evidence
+
+log = logging.getLogger("canon.contributions")
 
 TYPES = ("error", "outdated", "missing", "other")
 TYPE_LABELS = {"error": "内容有误", "outdated": "已过时", "missing": "缺了什么", "other": "其他"}
@@ -524,51 +529,52 @@ def submit(
 
     stamp = now_iso(_now(now))
     triage = _initial_triage(settings)
-    cur = conn.execute(
-        "INSERT INTO contribution (created_at, updated_at, author, channel, agent_name, type, "
-        "target_basename, target_dir, quote, quote_section, quote_found, description, suggestion, "
-        "evidence_refs, base_version, triage_status, bot_id, reporter_id, reporter_name) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            stamp,
-            stamp,
-            viewer.user_id,
-            channel,
-            agent_name,
-            kind,
-            target,
-            target_dir,
-            quote_text,
-            section,
-            None if found is None else int(found),
-            desc,
-            sugg,
-            json.dumps(refs, ensure_ascii=False),
-            base_version,
-            triage,
-            bot_id,
-            reporter_id,
-            reporter_name,
-        ),
-    )
-    cid = int(cur.lastrowid)
-    record_event(conn, cid, viewer.user_id, "submit", {"channel": channel}, now=now)
-    if triage == "skipped":
-        record_event(conn, cid, SYSTEM, "triage_skipped", {}, now=now)
-    audit.record(
-        conn,
-        actor=viewer.user_id,
-        action="contribution_submit",
-        detail={
-            "id": cid,
-            "type": kind,
-            "channel": channel,
-            "target": target,
-            "dir": target_dir,
-            "description_len": len(desc),
-        },
-        now=now,
-    )
+    with rebuild_transaction(conn):  # 一起成或一起不成：收了却报失败，对方会再提一遍
+        cur = conn.execute(
+            "INSERT INTO contribution (created_at, updated_at, author, channel, agent_name, type, "
+            "target_basename, target_dir, quote, quote_section, quote_found, description, suggestion, "
+            "evidence_refs, base_version, triage_status, bot_id, reporter_id, reporter_name) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                stamp,
+                stamp,
+                viewer.user_id,
+                channel,
+                agent_name,
+                kind,
+                target,
+                target_dir,
+                quote_text,
+                section,
+                None if found is None else int(found),
+                desc,
+                sugg,
+                json.dumps(refs, ensure_ascii=False),
+                base_version,
+                triage,
+                bot_id,
+                reporter_id,
+                reporter_name,
+            ),
+        )
+        cid = int(cur.lastrowid)
+        record_event(conn, cid, viewer.user_id, "submit", {"channel": channel}, now=now)
+        if triage == "skipped":
+            record_event(conn, cid, SYSTEM, "triage_skipped", {}, now=now)
+        audit.record(
+            conn,
+            actor=viewer.user_id,
+            action="contribution_submit",
+            detail={
+                "id": cid,
+                "type": kind,
+                "channel": channel,
+                "target": target,
+                "dir": target_dir,
+                "description_len": len(desc),
+            },
+            now=now,
+        )
     got = get(conn, cid)
     assert got is not None
     return got
@@ -1158,6 +1164,24 @@ def mark_fixed(
         now=now,
     )
     return got
+
+
+def settle(
+    conn: sqlite3.Connection, mark: Callable[..., Contribution], c: Contribution, **kwargs: Any
+) -> tuple[str, str | None]:
+    """落库之后的收尾：跑 ``mark``（``mark_landed`` / ``mark_fixed``），返回（贡献现在的状态, 没收成时要告诉人的话）。
+
+    commit 已经推上去了。收不了尾（库正忙、那几秒里贡献被别人处理了）也不能报成落库失败：不然人会再改一遍，
+    agent 会再写一遍。
+    """
+    try:
+        with rebuild_transaction(conn):
+            return mark(conn, c.id, **kwargs).status, None
+    except Exception as exc:  # noqa: BLE001
+        log.exception("贡献 #%s 的改动已落库，但没能收尾", c.id)
+        why = str(exc) if isinstance(exc, ContributionError) else "没写进数据库，请稍后手动处理"
+        fresh = get(conn, c.id) or c
+        return fresh.status, f"文档已落库，不用再改一遍。贡献 #{c.id} 没能标成已处理：{why}"
 
 
 def expire_claims(conn: sqlite3.Connection, *, now: datetime.datetime | None = None) -> int:

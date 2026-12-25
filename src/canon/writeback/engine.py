@@ -35,6 +35,7 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,7 @@ from canon.core.layout import Layout, layout_of
 from canon.core.zones import normalize_rel_path
 from canon.identity.access import Viewer
 from canon.indexing.gitsync import (
+    SITE_PUSH,
     GitError,
     _git,
     bot_args,
@@ -60,7 +62,14 @@ from canon.indexing.gitsync import (
 from canon.writeback import readiness
 from canon.writeback import sync as sync_mod
 from canon.writeback.attribution import CHANGE_TYPES, Attribution, commit_message, identity
-from canon.writeback.gates import GATES, GateItem, NOT_OVERRIDABLE, path_problem, run_changeset_gates
+from canon.writeback.gates import (
+    GATES,
+    GateItem,
+    NOT_OVERRIDABLE,
+    basename_at,
+    path_problem,
+    run_changeset_gates,
+)
 from canon.writeback.lock import LOCK_TIMEOUT, WriteBusy, kb_write_lock
 
 #: 新 Important：broad except 原来既不记日志也不留痕，程序性 bug（比如闸门
@@ -88,7 +97,8 @@ class Change:
       锁内比对（直改必给，由 ``writeback.direct`` 把关；提案的旧行可能没有）；
     - create：``path`` + ``content``；
     - delete：``path``（+ ``base_version``）；
-    - move：``path`` → ``new_path``（+ ``base_version``），内容不动。
+    - move：``path`` → ``new_path``（+ ``base_version``）。``content`` 一般不给，原样搬走；换了目录要
+      一起重算它自己的相对链接时，给重算之后的全文（``linkrewrite.moved_content``）。
     """
 
     op: str
@@ -241,25 +251,33 @@ class _Resolved:
     def touched(self) -> list[str]:
         return [self.path] + ([self.new_path] if self.new_path else [])
 
-    def gate_item(self) -> GateItem:
+    def gate_item(self, conn) -> GateItem:
+        content = self.new_text
+        if content is None and self.op == "move":
+            content = self.old_text  # 原样搬走：闸门照新位置看它的相对链接还通不通
         return GateItem(
             op=self.op,
-            basename=_stem(self.path),
+            basename=basename_at(conn, self.path),
             path=self.path,
-            content=_gate_text(self.new_text) if self.new_text is not None else None,
+            content=_gate_text(content) if content is not None else None,
             new_path=self.new_path,
             old_text=_gate_text(self.old_text) if self.old_text is not None else None,
         )
 
-    def landed(self) -> LandedFile:
+    def landed(self, conn) -> LandedFile:
+        """落库结果。名字要等重建索引之后再问：新建、搬动可能改变重名的几篇里谁用短名字。"""
         where = self.new_path or self.path
-        if self.op == "delete":
-            version = None
-        elif self.op == "move":
-            version = content_version(self.original or b"")
-        else:
-            version = content_version(self.new_bytes or b"")
-        return LandedFile(where, _stem(where), self.op, version)
+        raw = self.new_bytes if self.new_bytes is not None else self.original
+        version = None if self.op == "delete" else content_version(raw or b"")
+        return LandedFile(where, _name_at(conn, where), self.op, version)
+
+
+def _name_at(conn, path: str) -> str:
+    """``basename_at``，但索引读不了时退回文件名——commit 已经落地之后，不能为了报个名字把异常漏出去。"""
+    try:
+        return basename_at(conn, path)
+    except Exception:  # noqa: BLE001
+        return _stem(path)
 
 
 def _err(index: int, path: str | None, message: str, *, code: str | None = None) -> dict[str, Any]:
@@ -273,11 +291,11 @@ def _err(index: int, path: str | None, message: str, *, code: str | None = None)
     return out
 
 
-def _conflict(index: int, path: str, message: str, expected=None, actual=None) -> dict[str, Any]:
+def _conflict(conn, index: int, path: str, message: str, expected=None, actual=None) -> dict[str, Any]:
     return {
         "index": index,
         "path": path,
-        "basename": _stem(path),
+        "basename": _name_at(conn, path),
         "expected": expected,
         "actual": actual,
         "message": message,
@@ -369,6 +387,26 @@ def _precheck(root: Path, changes, viewer: Viewer, layout: Layout):
     return ok, errors
 
 
+def _ignored(root: Path, items) -> list[dict[str, Any]]:
+    """要新建、却被 ``.gitignore`` 忽略的。``git add`` 不收它们，等写到一半才失败就成了「写回坏了」；
+    先问清楚，才说得出是位置的问题。搬动不问：``git mv`` 本来就搬得进去。问不出来（git 出错）当没有，
+    后面照常报。check-ignore 不认 ``--literal-pathspecs``；通配符在路径闸门已经挡掉了。"""
+    new = {path: i for i, ch, path, _ in items if ch.op == "create"}
+    if not new:
+        return []
+    proc = git_run(root, "check-ignore", "-z", "--stdin", stdin="\0".join(new))
+    if proc.returncode not in (0, 1):  # 1 = 一个都没忽略
+        log.warning("writeback: 查 .gitignore 失败（%s）：%s", proc.returncode, proc.stderr.strip())
+    hits = set(proc.stdout.split("\0"))
+    return [_err(i, p, "这个位置被 .gitignore 忽略了，换个目录或文件名") for p, i in new.items() if p in hits]
+
+
+def _whole(text: str, content: str) -> str:
+    """整篇换成 ``content``，换行风格与 BOM 跟着原文走。"""
+    new_text = match_newlines(content, "\r\n" in text)
+    return "\ufeff" + new_text if text.startswith("\ufeff") and not new_text.startswith("\ufeff") else new_text
+
+
 def _edit(r: _Resolved) -> str | None:
     ch = r.change
     try:
@@ -378,15 +416,12 @@ def _edit(r: _Resolved) -> str | None:
     r.old_text = text
     if (ch.content is None) == (ch.replacements is None):
         return "content 与 replacements 二选一：给且只给一个"
-    crlf = "\r\n" in text
     if ch.replacements is not None:
-        new_text, problem = apply_replacements(text, ch.replacements, crlf=crlf)
+        new_text, problem = apply_replacements(text, ch.replacements, crlf="\r\n" in text)
         if problem:
             return problem
     else:
-        new_text = match_newlines(ch.content or "", crlf)
-        if text.startswith("\ufeff") and not new_text.startswith("\ufeff"):
-            new_text = "\ufeff" + new_text
+        new_text = _whole(text, ch.content or "")
     if new_text == text:
         return "改完和原文一模一样，没有要落库的改动"
     r.new_text = new_text
@@ -394,7 +429,18 @@ def _edit(r: _Resolved) -> str | None:
     return None
 
 
-def _read_all(root: Path, items):
+def _move(r: _Resolved) -> None:
+    """搬动的那篇：读得出文字的留给闸门看；给了 ``content`` 的（重算过相对链接）搬过去之后写成它。"""
+    try:
+        r.old_text = (r.original or b"").decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    if r.change.content is not None:
+        r.new_text = _whole(r.old_text, r.change.content)
+        r.new_bytes = r.new_text.encode("utf-8")
+
+
+def _read_all(conn, root: Path, items):
     resolved, conflicts, errors = [], [], []
     total = 0
     for i, ch, path, new_path in items:
@@ -402,29 +448,31 @@ def _read_all(root: Path, items):
         r = _Resolved(ch, path, new_path)
         if ch.op == "create":
             if target.exists():
-                conflicts.append(_conflict(i, path, "目标位置已经有文件了"))
+                conflicts.append(_conflict(conn, i, path, "目标位置已经有文件了"))
                 continue
             r.new_text = ch.content or ""
             r.new_bytes = r.new_text.encode("utf-8")
         else:
             if not target.is_file():
-                conflicts.append(_conflict(i, path, "文档已不存在（被删除或改名了），请重新读取"))
+                conflicts.append(_conflict(conn, i, path, "文档已不存在（被删除或改名了），请重新读取"))
                 continue
             r.original = target.read_bytes()
             actual = content_version(r.original)
             if ch.base_version is not None and ch.base_version != actual:
                 conflicts.append(
-                    _conflict(i, path, "文档在你读取之后被改过，请重新读取后再改", ch.base_version, actual)
+                    _conflict(conn, i, path, "文档在你读取之后被改过，请重新读取后再改", ch.base_version, actual)
                 )
                 continue
             if ch.op == "move" and (root / new_path).exists():
-                conflicts.append(_conflict(i, new_path, "目标位置已经有文件了"))
+                conflicts.append(_conflict(conn, i, new_path, "目标位置已经有文件了"))
                 continue
             if ch.op == "edit":
                 problem = _edit(r)
                 if problem:
                     errors.append(_err(i, path, problem))
                     continue
+            elif ch.op == "move":
+                _move(r)
         size = len(r.new_bytes or b"")
         if size > MAX_FILE_BYTES:
             errors.append(_err(i, path, f"单个文件不能超过 {MAX_FILE_BYTES // _MB} MB（这篇 {size} 字节）"))
@@ -449,7 +497,8 @@ def _apply(root: Path, resolved: list[_Resolved], new_dirs: list[Path]) -> None:
             new_dirs.extend(_missing_ancestors(root, target.parent))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(r.new_bytes or b"")
-            _git(root, *_LITERAL, "add", "--", r.path)
+            # 改库里已有的用 -u：放在 .gitignore 忽略的目录里的，不带它 git add 会拒收
+            _git(root, *_LITERAL, "add", *(["-u"] if r.op == "edit" else []), "--", r.path)
         elif r.op == "delete":
             _git(root, *_LITERAL, "rm", "--quiet", "--", r.path)
         elif r.op == "move":
@@ -457,6 +506,9 @@ def _apply(root: Path, resolved: list[_Resolved], new_dirs: list[Path]) -> None:
             (root / r.new_path).parent.mkdir(parents=True, exist_ok=True)
             # git mv 而不是写 + 删：让 git 自己认出这是重命名，历史才连得上
             _git(root, *_LITERAL, "mv", "--", r.path, r.new_path)
+            if r.new_bytes is not None:
+                (root / r.new_path).write_bytes(r.new_bytes)
+                _git(root, *_LITERAL, "add", "-u", "--", r.new_path)
 
 
 def _commit(root: Path, resolved: list[_Resolved], message: str, author: str) -> None:
@@ -570,6 +622,13 @@ def _push_refspec(root: Path) -> str:
     return f"HEAD:{merge_ref}" if merge_ref else "HEAD"
 
 
+def _git_push(root: Path, remote: str, refspec: str) -> subprocess.CompletedProcess[str]:
+    """站内自己的推送。闸门在落库前就过了，索引也在落库时更新，两个钩子没有别的事可做：带上 ``SITE_PUSH``，
+    钩子脚本见到就放行，不必各起一个 Python。只对 main 这样做，别的分支照旧由 pre-receive 拒收。"""
+    own = {SITE_PUSH: "1"} if refspec.endswith(":refs/heads/main") else None
+    return git_run(root, "push", "--quiet", remote, refspec, env=own)
+
+
 def _push(conn, settings, root: Path, resolved: list[_Resolved], base: str) -> _PushOutcome:
     """推送；被抢先时看**全部未推送提交动到的文件**。
 
@@ -602,7 +661,7 @@ def _push(conn, settings, root: Path, resolved: list[_Resolved], base: str) -> _
     refspec = _push_refspec(root)
     for _ in range(PUSH_ATTEMPTS):
         mine = head_sha(root)
-        proc = git_run(root, "push", "--quiet", remote, refspec)
+        proc = _git_push(root, remote, refspec)
         if proc.returncode == 0:
             return _PushOutcome(True, mine)
         if git_run(root, "fetch", "--quiet", remote).returncode != 0:
@@ -721,7 +780,7 @@ def push_pending(conn, settings, *, lock_timeout: float = LOCK_TIMEOUT) -> PushR
             except Exception as exc:  # noqa: BLE001 ——原来只接 GitError，宽成
                 # Exception——这几步本质也是「推送准备阶段不能让异常漏出去」的同一条纪律。
                 return PushResult(False, pending, f"推送准备阶段 git 出错：{exc}")
-            proc = git_run(root, "push", "--quiet", remote, refspec)
+            proc = _git_push(root, remote, refspec)
             if proc.returncode != 0:
                 return PushResult(False, pending, f"推送失败：{first_line(proc.stderr) or '原因不明'}")
             try:
@@ -880,16 +939,17 @@ def _land_locked(conn, settings, changeset, attribution, viewer, allowed: frozen
     stage = "precheck"
     try:
         items, errors = _precheck(root, changeset.changes, viewer, layout_of(conn))
+        errors = errors or _ignored(root, items)
         if errors:
             return _fail("rejected", f"{len(errors)} 处不合规，整组未落库", errors=errors)
         stage = "read"
-        resolved, conflicts, errors = _read_all(root, items)
+        resolved, conflicts, errors = _read_all(conn, root, items)
         if conflicts:
             return _fail("conflict", f"{len(conflicts)} 处冲突，整组未落库", conflicts=conflicts, errors=errors)
         if errors:
             return _fail("rejected", f"{len(errors)} 处不合规，整组未落库", errors=errors)
         stage = "gates"
-        reports = run_changeset_gates(conn, [r.gate_item() for r in resolved], viewer)
+        reports = run_changeset_gates(conn, [r.gate_item(conn) for r in resolved], viewer)
     except Exception as exc:  # noqa: BLE001 ——这一段（路径与写权限预检、读原文
         # ``read_bytes``、变更集闸门）commit 还没开始做，工作树一个字节都没动过——读盘报
         # ``PermissionError``（P-A2）之类的异常不能让 land() 把它漏出去，老实报 error，
@@ -1021,7 +1081,7 @@ def _land_locked(conn, settings, changeset, attribution, viewer, allowed: frozen
             return _fail(
                 "push_conflict",
                 conflict_reason,
-                conflicts=[_conflict(0, p, "远端在你落库的同时改了这篇") for p in outcome.clash],
+                conflicts=[_conflict(conn, 0, p, "远端在你落库的同时改了这篇") for p in outcome.clash],
             )
         pushed = outcome.pushed
         push_paused = outcome.paused
@@ -1036,7 +1096,7 @@ def _land_locked(conn, settings, changeset, attribution, viewer, allowed: frozen
     except Exception as exc:  # noqa: BLE001 —— 已经落库，索引失败不能让这次落库变成异常
         note = (f"{note}；" if note else "") + f"已落库，但重建索引失败：{exc}"
 
-    files = tuple(r.landed() for r in resolved)
+    files = tuple(r.landed(conn) for r in resolved)
     if overridden:
         try:
             audit.record(

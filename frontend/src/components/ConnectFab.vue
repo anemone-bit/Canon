@@ -30,12 +30,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } fro
 
 import { ApiError, api } from '../api'
 import { isWriter } from '../lib/access'
+import { copyText } from '../lib/clipboard'
 import { connectPrompt } from '../lib/connectPrompt'
 import { restoreFocus } from '../lib/focusTrap'
 import { useAgent } from '../stores/agent'
 import { useSession } from '../stores/session'
 import { useToast } from '../stores/toast'
 import { useUi } from '../stores/ui'
+import CopyFallback from './CopyFallback.vue'
 
 const store = useSession()
 const toast = useToast()
@@ -50,6 +52,8 @@ const failed = ref('')
  */
 const cached = ref<{ secret: string; write: boolean; skillInstall: string | null } | null>(null)
 const done = ref(false)
+/** 复制不了时摆出来让人手动复制的整段提示词。token 已经签出来了，别处看不到它的明文。 */
+const manual = ref('')
 
 const agent = useAgent()
 const viewer = computed(() => store.session)
@@ -59,6 +63,7 @@ const allowWrite = toRef(ui, 'connectAllowWrite')
 // 勾选一变，上一份复制出去的就不是现在要的了：按钮回到「复制接入提示词」。
 watch(allowWrite, () => {
   done.value = false
+  manual.value = ''
 })
 
 const ball = ref<HTMLButtonElement | null>(null)
@@ -70,6 +75,7 @@ async function copyPrompt() {
   if (busy.value) return
   busy.value = true
   failed.value = ''
+  manual.value = ''
   try {
     const want = canWrite.value && allowWrite.value
     let got = cached.value
@@ -85,15 +91,18 @@ async function copyPrompt() {
       canWrite: got.write,
       skillInstall: got.skillInstall,
     })
-    await navigator.clipboard.writeText(text)
+    if (!(await copyText(text))) {
+      done.value = false
+      failed.value = '浏览器不让写剪贴板，请手动复制下面这段。'
+      manual.value = text
+      return
+    }
     done.value = true
     // 弹出层自己已经换成完成态（「再复制一次」），这条提示 5 秒后自己消失就够了：Toast 在顶栏
     // 下方正中，常驻的话会一直压着那一条上能点的控件，比如关系图的视图工具条。
     toast.push('接入提示词已复制。粘给 Claude Code 或 Codex 执行即可。', 'ok')
   } catch (error) {
-    // 复制失败与签发失败是两回事，别都说成「失败了」。
-    if (error instanceof ApiError) failed.value = error.message
-    else failed.value = '浏览器不让写剪贴板。到 /tokens 页手动复制吧。'
+    failed.value = error instanceof ApiError ? error.message : '签发失败，请稍后重试。'
   } finally {
     busy.value = false
   }
@@ -212,7 +221,8 @@ onBeforeUnmount(() => {
         </button>
 
         <p v-if="failed" class="notice notice-bad small-note">{{ failed }}</p>
-        <p v-else class="foot">
+        <CopyFallback v-if="manual" :text="manual" label="接入提示词" />
+        <p v-if="!failed" class="foot">
           会用一枚名为「一键接入」的 token，<strong>每次页面刷新后再点都会换新的</strong>，
           上一份配置随即失效。它绑你的账号、只占 1 枚额度，随时可以在
           <RouterLink to="/tokens" @click="ui.closeConnect()">token 页</RouterLink>吊销。

@@ -196,6 +196,37 @@ def test_the_apps_own_push_is_waved_through_before_the_db_is_opened(site):
     assert r.returncode == 0, r.stderr
 
 
+def test_a_site_save_does_not_start_python_in_the_hooks(site):
+    """网页每保存一次就推一次。两个钩子各起一个 Python 只为回一句「放行」，保存就要多等一倍。"""
+    from canon.writeback import engine
+
+    B._install_hooks(site.settings, site.settings.bare_repo, python=str(site.tmp / "no-such-python"))
+    kb = site.settings.kb_root
+    _quiet_config(kb)
+    commit_file(kb, API, (kb / API).read_text(encoding="utf-8") + "\n站内落的\n", "站内落库", as_bot=True)
+    conn = connect(site.settings.db_path)
+    try:
+        out = engine.push_pending(conn, site.settings)
+    finally:
+        conn.close()
+    assert out.pushed, out.reason
+    assert git(site.settings.bare_repo, "rev-parse", "main") == git(kb, "rev-parse", "HEAD")
+    git(site.local, "pull", "-q")
+    _write(site.local, API, (site.local / API).read_text(encoding="utf-8") + "\n别人推的\n")
+    _commit(site.local, "别人推的")
+    assert push(site.local, "origin", "main").returncode != 0, "别人的推送照样要过钩子"
+
+
+def test_the_site_cannot_open_another_branch_either(site):
+    from canon.writeback import engine
+
+    kb = site.settings.kb_root
+    _quiet_config(kb)
+    commit_file(kb, API, (kb / API).read_text(encoding="utf-8") + "\n站内落的\n", "站内落库", as_bot=True)
+    r = engine._git_push(kb, "origin", "HEAD:refs/heads/side")
+    assert r.returncode != 0 and "只收 main" in r.stderr
+
+
 def test_the_first_push_only_checks_paths(tmp_path, mini_kb):
     data = tmp_path / "data"
     data.mkdir()
@@ -288,6 +319,24 @@ def test_the_first_push_clones_the_live_copy_and_builds_the_index(tmp_path, mini
     conn.close()
 
 
+def test_a_push_never_touches_a_directory_the_site_only_reads(site, tmp_path):
+    """知识库目录指到了用户自己的仓库：推到 kb.git 的东西和它无关，更不能顺手去拉它的上游。"""
+    upstream, docs = tmp_path / "upstream", tmp_path / "docs"
+    upstream.mkdir()
+    git(upstream, "init", "-q", "-b", "main")
+    _quiet_config(upstream)
+    first = commit_file(upstream, "a.md", "# a\n", "第一版")
+    git(tmp_path, "clone", "-q", str(upstream), str(docs))
+    commit_file(upstream, "a.md", "# a v2\n", "第二版")
+    B.bootstrap(dataclasses.replace(site.settings, kb_root=docs))
+
+    _write(site.local, API, (site.local / API).read_text(encoding="utf-8") + "\n推上去的一行\n")
+    _commit(site.local, "改一篇")
+    r = push(site.local, "origin", "main")
+    assert r.returncode != 0 and str(docs) in r.stderr and "看不到" in r.stderr
+    assert git(docs, "rev-parse", "HEAD").strip() == first
+
+
 def test_the_apps_own_push_does_not_sync_or_audit(site):
     kb = site.settings.kb_root
     _quiet_config(kb)
@@ -297,6 +346,24 @@ def test_the_apps_own_push_does_not_sync_or_audit(site):
     assert r.returncode == 0, r.stderr
     assert "增量完成" not in r.stderr
     assert len(_audit(site.settings, "git_push")) == before
+
+
+def test_an_accepted_push_is_not_a_traceback_when_its_audit_row_cannot_be_written(site, monkeypatch):
+    """推送已经收下了：库正忙记不上这一行，不能让推送的人看到一屏报错。"""
+    import sqlite3
+
+    from canon.core import audit
+
+    def busy(*_args, **_kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(audit, "record", busy)
+    head = git(site.settings.bare_repo, "rev-parse", "main").strip()
+    update = H.Update(H.ZERO, "f" * 40, H.MAIN)
+    out = H.post_receive(
+        site.settings, [update], pusher="boss", options=[], open_conn=lambda: connect(site.settings.db_path)
+    )
+    assert out.code == 0 and any(head[:12] in line for line in out.lines)
 
 
 def test_a_busy_write_lock_does_not_fail_the_push(site, monkeypatch):

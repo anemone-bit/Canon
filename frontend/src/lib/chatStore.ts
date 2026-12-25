@@ -16,6 +16,10 @@
 
 const PREFIX = 'canon:chat:'
 
+/** 服务端一次最多收几条、每条最多几个字（web/api/agent.py 的 MAX_HISTORY、MAX_TEXT）。 */
+export const MAX_HISTORY = 200
+export const MAX_TEXT = 20_000
+
 export interface ChatToolCall {
   name: string
   args: Record<string, unknown>
@@ -53,6 +57,8 @@ export interface ChatMessage {
   fallback?: { reason: string; results: unknown[]; transport?: boolean }
   /** 本轮压缩掉的早期工具结果条数（灰章用） */
   compacted?: number
+  /** 对话太长，前面的一部分这一次没有发出去。只在前端用。 */
+  trimmed?: boolean
   /** 本轮怎么结束的（SSE done 事件）：end_turn | max_steps | error。「报缺口」提示条认 max_steps；旧会话里没有。 */
   stop?: string
   pending?: boolean
@@ -191,6 +197,31 @@ export function toWire(messages: ChatMessage[]): ChatMessage[] {
       return { role: m.role, content: m.content ?? '' }
     })
     .filter((m) => (m.role === 'tool' ? Boolean(m.tool) : true))
+}
+
+/** 有几个字，数法同服务端（Python 按码点数）：一个表情是一个字，`length` 会算成两个。 */
+export function sizeOf(text: string): number {
+  return text.length > MAX_TEXT ? [...text].length : text.length
+}
+
+const SHORTENED = '…（太长，后面的没有发送）'
+
+/**
+ * 裁到服务端一次收得下。超了是整个请求被拒，不裁的话一段对话聊长了就再也接不下去。
+ *
+ * 从最新的往回留，开头落在某一次提问上：工具指针离开它跟着的那条回答，服务端就不认了。一轮都留不下时
+ * 只剩最后这一问（`slice(-1)`）。留下来的里面哪条太长，只发开头。`cut` = 有没发出去的，要说给人听。
+ */
+export function fitWire(wire: ChatMessage[]): { messages: ChatMessage[]; cut: boolean } {
+  const from = wire.findIndex((m, i) => m.role === 'user' && wire.length - i <= MAX_HISTORY)
+  let cut = from !== 0
+  const messages = wire.slice(from).map((m) => {
+    if (sizeOf(m.content ?? '') <= MAX_TEXT) return m
+    cut = true
+    const kept = [...m.content!].slice(0, MAX_TEXT - SHORTENED.length).join('')
+    return { ...m, content: kept + SHORTENED }
+  })
+  return { messages, cut }
 }
 
 function isConversation(value: unknown): value is Conversation {

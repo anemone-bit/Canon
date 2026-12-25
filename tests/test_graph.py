@@ -265,3 +265,65 @@ def test_single_direction_links_still_draw_an_edge(conn, tmp_path):
     graph = global_graph(conn, viewer=SINGLE_USER_VIEWER)
     links = [e for e in graph.edges if e.kind == "link"]
     assert len(links) == 1, "单向链接就该有一条边"
+
+
+# ── 局部图的规模 ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def star(conn, tmp_path):
+    """一篇目录页链到 30 篇，它们都写着同一个 service；第 15 篇被另外 3 篇多链了几次，另有一篇只链着第 1 篇。"""
+    from synonym_helpers import make_kb, reindex
+
+    docs = {f"docs/d{i:02}.md": f"---\nservice: pay\n---\n# d{i:02}\n" for i in range(30)}
+    docs["docs/hub.md"] = "# hub\n\n" + " ".join(f"[[d{i:02}]]" for i in range(30))
+    for i in (5, 6, 7):
+        docs[f"docs/d{i:02}.md"] += "\n[[d15]]\n"
+    docs["docs/far.md"] = "---\nservice: solo\n---\n# far\n\n[[d01]]\n"
+    reindex(conn, make_kb(tmp_path, docs))
+    return conn
+
+
+def test_local_graph_draws_a_shared_service_as_a_star(star):
+    g = local_graph(star, _id(star, "d01"), viewer=ADMIN)
+    service = [e for e in g.edges if e.kind == "service"]
+    assert {e.source for e in service} == {service_node_id("pay")} and len(service) == 30, "30 篇连一个枢纽，不是两两相连"
+    assert service_node_id("solo") not in {n.id for n in g.nodes}, "只有一篇的服务连不起谁，不画"
+    assert g.truncated is False
+
+
+def test_local_graph_keeps_the_nearest_and_best_connected_when_it_is_too_big(star):
+    g = local_graph(star, _id(star, "hub"), viewer=ADMIN, limit=5)
+    labels = {n.label for n in g.nodes if n.kind == "doc"}
+    assert g.truncated is True and len(labels) == 5
+    assert {"hub", "d15"} <= labels and "far" not in labels, "近的在前，同样近的看谁的链接多"
+
+
+def test_local_graph_full_after_the_first_hop_still_says_truncated(star):
+    whole = local_graph(star, _id(star, "hub"), viewer=ADMIN)
+    docs = [n for n in whole.nodes if n.kind == "doc"]
+    assert len(docs) == 32 and whole.truncated is False
+    assert local_graph(star, _id(star, "hub"), viewer=ADMIN, limit=31).truncated is True
+    assert local_graph(star, _id(star, "hub"), viewer=ADMIN, limit=32).truncated is False
+
+
+def test_graphs_do_not_name_a_service_through_a_profile_the_viewer_cannot_see(conn, tmp_path):
+    """服务名写在档案上、这篇只是被档案列为来源：看不见档案的人，也不该从图里看到这个名字。"""
+    from canon.identity.access import Viewer
+    from synonym_helpers import make_kb, reindex
+
+    docs = {
+        "secret/hush.md": "---\nkind: service\nsources: [a, b]\n---\n# hush\n",
+        "open/a.md": "# a\n\n[[b]]\n",
+        "open/b.md": "# b\n",
+    }
+    reindex(conn, make_kb(tmp_path, docs))
+    outsider = Viewer(user_id=None, roles=("r",), scopes=(("r", (("open", True),)),))
+    for viewer, seen in ((ADMIN, True), (outsider, False)):
+        for g in (
+            local_graph(conn, _id(conn, "a"), viewer=viewer),
+            global_graph(conn, viewer=viewer, service_hubs=True),
+            service_graph(conn, "hush", viewer=viewer),
+        ):
+            assert (service_node_id("hush") in {n.id for n in g.nodes}) is seen
+        assert bool(related(conn, _id(conn, "a"), viewer=viewer)["siblings"]) is seen

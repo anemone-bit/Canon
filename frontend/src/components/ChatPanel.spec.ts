@@ -5,6 +5,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Conversation } from '../lib/chatStore'
 import { useAgent } from '../stores/agent'
 import { useSession } from '../stores/session'
+import { useToast } from '../stores/toast'
 import ChatPanel from './ChatPanel.vue'
 
 // jsdom 没有 Element.scrollTo；面板切会话、发送时都会滚到底。
@@ -137,6 +138,19 @@ describe('对话面板', () => {
     await box.trigger('keydown', { key: 'Enter' })
     expect(send).toHaveBeenCalledWith('account 有哪些坑', 'account')
     expect((box.element as HTMLTextAreaElement).value).toBe('')
+  })
+
+  it('一条太长服务端不收：提示一声，字还在输入框里，不进会话', async () => {
+    login(true)
+    const agent = useAgent()
+    const wrapper = mountIt()
+    const box = wrapper.get('textarea')
+    const long = '长'.repeat(20_001)
+    await box.setValue(long)
+    await box.trigger('keydown', { key: 'Enter' })
+    expect((box.element as HTMLTextAreaElement).value).toBe(long)
+    expect(agent.messages).toEqual([])
+    expect(useToast().items[0].text).toContain('缩短后再发')
   })
 
   it('Shift+Enter 是换行，不发送', async () => {

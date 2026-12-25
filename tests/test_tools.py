@@ -55,6 +55,16 @@ def test_search_kb_hint_points_at_section_retrieval(indexed_mini):
     assert "get_doc" in search_kb(conn, ADMIN, "crm")["hint"]
 
 
+def test_search_kb_says_so_when_there_are_more_than_it_listed(indexed_mini):
+    """列不下的要说出来，不然模型会以为库里只有这几篇；列全了就不多带字段（省 token）。"""
+    conn, _ = indexed_mini
+    everything = search_kb(conn, ADMIN, "crm", limit=50)
+    assert "total" not in everything and everything["count"] > 2
+    page = search_kb(conn, ADMIN, "crm", limit=2)
+    assert page["count"] == 2 and page["total"] == everything["count"]
+    assert f"共 {page['total']} 篇" in page["hint"]
+
+
 def test_search_kb_filters(indexed_mini):
     conn, _ = indexed_mini
     assert search_kb(conn, ADMIN, "crm", zone="program/databases")["count"] >= 1
@@ -138,6 +148,41 @@ def test_get_service_facts_is_clipped_by_role(indexed_mini):
     assert "program/apis" not in out["docs_by_zone"]
     assert out["route_count"] == 0
     assert out["table_count"] == 0
+
+
+def test_route_and_table_counts_go_past_one_hundred(indexed_mini):
+    """数目不能拿「最多列 100 条」的清单去数：有 150 条接口的服务，问它有多少会答成 100。"""
+    conn, _ = indexed_mini
+    doc = conn.execute("SELECT id FROM doc WHERE basename = 'crm-Customer'").fetchone()[0]
+    conn.executemany(
+        "INSERT INTO api_route (doc, method, path, full_path, service, heading, line) VALUES (?,?,?,?,?,?,?)",
+        [(doc, "GET", f"/r{i}", f"/r{i}", "crm", "h", 1) for i in range(150)],
+    )
+    conn.executemany(
+        "INSERT INTO db_table (doc, table_name, service, heading, line) VALUES (?,?,?,?,?)",
+        [(doc, f"t{i}", "crm", "h", 1) for i in range(120)],
+    )
+    facts = get_service_facts(conn, ADMIN, "crm")
+    assert (facts["route_count"], facts["table_count"]) == (153, 122)
+    listed = next(s for s in list_services(conn, ADMIN) if s["name"] == "crm")
+    assert (listed["routes"], listed["tables"]) == (153, 122)
+
+
+def test_a_dossier_over_the_budget_comes_back_as_an_outline(indexed_mini, mini_kb, tmp_path):
+    """说明里让 agent「先来这里」：一篇很长的档案不能绕开 get_doc 那条预算，整篇灌进上下文。"""
+    from canon.core.config import Settings
+
+    conn, _ = indexed_mini
+    whole = get_service_facts(conn, ADMIN, "crm")["profile"]
+    assert "# crm 服务档案" in whole["body"] and "outline" not in whole
+
+    tight = Settings(kb_root=mini_kb, db_path=tmp_path / "x.db", max_body_bytes=10, outline_budget=10)
+    # 请求体里自己带的上限不算数：预算由运维配的说了算
+    profile = call(conn, ADMIN, "get_service_facts", tight, service="crm", max_body_bytes=10_000_000)["profile"]
+    assert "body" not in profile and profile["body_omitted"] is True
+    assert [e["heading"] for e in profile["outline"]] == ["crm 服务档案"]
+    assert profile["bytes"] > 10 and "get_doc" in profile["hint"]
+    assert profile["basename"] == "crm" and set(profile["provenance"]) == PROV
 
 
 def test_unknown_service_returns_none(indexed_mini):

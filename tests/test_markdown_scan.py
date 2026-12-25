@@ -1,5 +1,8 @@
+import time
+
 from canon.parse.markdown_scan import (
     Section,
+    extract_relative_links,
     extract_title,
     extract_wiki_links,
     split_sections,
@@ -121,3 +124,63 @@ def test_strip_code_handles_double_backtick_spans():
     assert strip_code("裸名链接（``[[crm-xxx]]``）按名解析").strip() == "裸名链接（）按名解析"
     assert extract_wiki_links("见 ``[[示例]]`` 与 [[crm-库表结构]]")[0].target == "crm-库表结构"
     assert len(extract_wiki_links("见 ``[[示例]]``")) == 0
+
+
+def test_a_longer_fence_can_show_a_shorter_one():
+    """四个反引号包住一段带代码块的示例：里面的 ``` 是内容，不是结尾。"""
+    body = "\n".join([
+        "# 写文档的规矩",
+        "````md",
+        "```bash",
+        "# 安装依赖",
+        "```",
+        "[[示例里的不算]]",
+        "````",
+        "## 下一节",
+        "[[真链接]]",
+    ])
+    assert [s.heading for s in split_sections(body)] == ["写文档的规矩", "下一节"]
+    assert [link.target for link in extract_wiki_links(body)] == ["真链接"]
+
+
+def test_a_fence_closes_only_on_a_bare_marker_of_the_same_kind():
+    """结束行只有围栏符号本身（可以更长、可以有尾随空白）；带语言名的、换了符号的都是内容。"""
+    body = "```\n```python\n# 一\n~~~\n# 二\n`````  \n# 三"
+    assert [s.heading for s in split_sections(body)] == ["", "三"]
+
+
+def test_a_line_starting_with_an_inline_triple_backtick_span_is_not_a_fence():
+    """整段代码写在一行里的 ```x``` 是行内代码，后面的标题照常算。"""
+    body = "```npm ci``` 装依赖\n# 甲\n[[乙]]"
+    assert [s.heading for s in split_sections(body)] == ["", "甲"]
+    assert [link.target for link in extract_wiki_links(body)] == ["乙"]
+
+
+def test_an_unmatched_backtick_run_does_not_hide_the_links_after_it():
+    """行内代码两头的反引号个数要一样：多出来的反引号是普通字符。"""
+    assert [link.target for link in extract_wiki_links("``` 见 [[甲]] 与 ``[[乙]]``")] == ["甲"]
+
+
+def test_relative_links_keep_every_way_of_writing_them():
+    line = "[![徽章](a.png)](a.md) [当心!](b.md) [a!b](c.md) ![图!](d.png) [x [y] ![z]](e.md) ![](f.png)"
+    assert [(link.target, link.embed) for link in extract_relative_links(line, "x.md")] == [
+        ("a.md", False), ("a.png", True), ("b.md", False), ("c.md", False),
+        ("d.png", True), ("e.md", False), ("f.png", True),
+    ]
+
+
+def test_hostile_lines_are_scanned_in_reasonable_time():
+    """一行写成什么样都不能卡住：建索引、写入闸门、改名改写链接都要扫正文。"""
+    lines = [
+        "[a](b.md) [" + "![x]" * 2000,       # 没闭合的方括号后面一串图片：每个 ! 两种吃法就是 2 的 n 次方
+        "`" * 20_000 + "x" * 20_000,          # 没配对的一长串反引号
+        "# 标题" + " " * 20_000 + "x",        # 标题中间一大片空格
+        "\\[" * 40_000,                       # 一长串转义的方括号：每个都当成定义的开头去试就是平方级
+    ]
+    started = time.monotonic()
+    for line in lines:
+        extract_wiki_links(line)
+        extract_relative_links(line, "x.md")
+        split_sections(line)
+        extract_title({}, line, "x")
+    assert time.monotonic() - started < 5

@@ -46,7 +46,7 @@ from canon.query.health import (
     stale_docs,
 )
 from canon.query.search import Fts5SearchBackend
-from canon.query.services import docs_for_service, public_services
+from canon.query.services import docs_for_service, public_services, service_doc_counts
 from canon.query.synonyms import overview as synonyms_overview
 from canon.web.deps import AdminDep, ApiViewerDep, ConnDep, SettingsDep, StatusDep
 
@@ -69,7 +69,7 @@ def stats(conn: ConnDep, viewer: ApiViewerDep, status: StatusDep) -> dict[str, A
     return {
         "docs": sum(n for _, n in zones),
         "zones": [{"zone": z, "count": n} for z, n in zones],
-        "services": len(public_services(conn)),
+        "services": len(public_services(conn, viewer=viewer)),
         "broken_links": len(broken_links(conn, viewer)),
         "index": status.as_dict(),
         "viewer": {"user_id": viewer.user_id, "roles": list(viewer.roles)},
@@ -138,6 +138,8 @@ def search(
         "query": q or "",
         "tag": tag,
         "count": len(outcome.hits),
+        # 一共命中多少篇，不随翻页变；count 只是这一页的条数
+        "total": outcome.total,
         # 降级要说出来，别让人以为是全词精确命中
         "match": outcome.match,
         "dropped": list(outcome.dropped),
@@ -204,8 +206,7 @@ def doc(
     # 本篇断链随文档一起给：正文里已经标红，页面底部还要能数清有几处。
     payload["broken_links"] = [
         {"target": r.target_raw, "form": r.form, "line": r.line}
-        for r in broken_links(conn, viewer)
-        if r.src_path == view.provenance.path
+        for r in broken_links(conn, viewer, doc_id=view.doc_id)
     ]
     # 成功返回才记（404 不记）；doc= 是规范 basename，热门文档按它汇总，不进日志行
     usage.record(
@@ -222,30 +223,28 @@ def doc(
 
 @router.get("/service")
 def services(conn: ConnDep, viewer: ApiViewerDep) -> dict[str, Any]:
+    docs = service_doc_counts(conn, viewer=viewer)
     return {
         "services": [
             {
                 "name": s["name"],
                 "domain": s["domain"],
                 "external": s["external"],
-                "docs": len(docs_for_service(conn, s["name"])),
+                "docs": docs.get(s["name"], 0),
             }
-            for s in public_services(conn)
+            for s in public_services(conn, viewer=viewer)
         ]
     }
 
 
 @router.get("/service/{name}")
 def service_detail(conn: ConnDep, viewer: ApiViewerDep, name: str) -> dict[str, Any]:
-    found = public_services(conn, name)
+    found = public_services(conn, name, viewer=viewer)
     if not found:
         raise _not_found()
     row = found[0]
-    members = docs_for_service(conn, name)
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for m in members:
-        if not viewer.can_see_dir(m["dir"]):
-            continue
+    for m in docs_for_service(conn, name, viewer=viewer):
         grouped.setdefault(m["zone"], []).append(
             {"basename": m["basename"], "path": m["path"], "title": m["title"]}
         )
@@ -315,7 +314,7 @@ def health(conn: ConnDep, viewer: ApiViewerDep, report: str, days: int = 90) -> 
         ]
     if report in ("frontmatter", "all"):
         out["frontmatter"] = [
-            {"path": r.path, "zone": r.zone, "reason": r.reason}
+            {"path": r.path, "zone": r.zone, "reason": r.reason, "indexed": r.indexed}
             for r in missing_frontmatter(conn, viewer)
         ]
     if report in ("stale", "all"):

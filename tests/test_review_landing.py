@@ -366,6 +366,24 @@ def test_a_failed_adoption_gives_the_contribution_back(kb):
     assert C.reject(kb.conn, V(kb, "wangwu"), c.id, "草稿过期了").status == "rejected"
 
 
+def test_an_overlong_note_is_refused_before_anything_lands(kb):
+    """先落库再报「备注太长」的话，文档改了、贡献却还挂着。"""
+    head, long = head_sha(kb.repo), "长" * (C.DESCRIPTION_MAX + 1)
+    c = _draft(kb, _submit(kb))
+    with pytest.raises(C.Invalid, match="采纳备注"):
+        review.adopt(kb.conn, kb.settings, V(kb, "lisi"), c.id, note=long)
+    assert C.get(kb.conn, c.id) == c, "没占位，状态也没动"
+    todo = C.send_to_todo(kb.conn, kb.settings, V(kb, "wangwu"), _submit(kb).id)
+    raw = (kb.repo / API).read_bytes()
+    text = drafts.as_text(raw).replace(OLD, NEW)
+    with pytest.raises(C.Invalid, match="修复备注"):
+        review.fix(
+            kb.conn, kb.settings, V(kb, "lisi"), todo.id, content=text, base_version=content_version(raw), note=long
+        )
+    assert C.get(kb.conn, todo.id) == todo, "没有自动认领"
+    assert head_sha(kb.repo) == head
+
+
 # ── 目标文档挪了 / 改名了 ────────────────────────────────────────
 
 

@@ -18,7 +18,7 @@ from typing import Any
 
 from canon.identity.access import Viewer
 from canon.query.docs import scope_clause
-from canon.query.services import public_service_sql
+from canon.query.services import public_services, visible_edge_sql
 
 _OVERVIEW_KEYS = ("docs", "services", "routes", "tables", "links", "tags")
 
@@ -39,10 +39,7 @@ def overview(conn: sqlite3.Connection, *, viewer: Viewer) -> dict[str, int]:
 
     return {
         "docs": count(f"SELECT count(*) FROM doc d WHERE {clause}"),
-        "services": count(
-            "SELECT count(DISTINCT se.service) FROM service_edge se "
-            f"JOIN doc d ON d.id = se.doc WHERE {clause} AND {public_service_sql('se.service')}"
-        ),
+        "services": len(public_services(conn, viewer=viewer)),
         "routes": count(
             f"SELECT count(*) FROM api_route r JOIN doc d ON d.id = r.doc WHERE {clause}"
         ),
@@ -146,14 +143,15 @@ def top_entities(
     if scope is None:
         return {"service": [], "route": [], "table": []}
     clause, params = scope
+    edge, edge_params = visible_edge_sql(conn, viewer, "se")
 
     services = [
         {"name": r["name"], "count": r["n"]}
         for r in conn.execute(
             "SELECT se.service AS name, count(DISTINCT d.id) AS n FROM service_edge se "
-            f"JOIN doc d ON d.id = se.doc WHERE {clause} AND {public_service_sql('se.service')} "
+            f"JOIN doc d ON d.id = se.doc WHERE {clause} AND {edge} "
             "GROUP BY se.service ORDER BY n DESC, name LIMIT ?",
-            [*params, limit],
+            [*params, *edge_params, limit],
         )
     ]
     tables = [

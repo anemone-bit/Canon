@@ -211,6 +211,48 @@ def test_a_rename_out_of_a_hidden_directory_only_shows_the_new_side(kb):
     assert "rename from program/apis/crm/crm-Customer.md" in full["diff"]
 
 
+def test_a_long_history_does_not_start_one_git_per_commit(kb, monkeypatch):
+    """起一次 git 就是几十毫秒：改过几百次的文档，逐个提交问一遍要等半分钟。"""
+    calls = []
+    real = H._git
+    monkeypatch.setattr(H, "_git", lambda *a, **kw: calls.append(a) or real(*a, **kw))
+
+    def cost():
+        calls.clear()
+        commits = _history(kb, "lisi", "crm-Customer")["commits"]
+        return len(commits), len(calls)
+
+    assert cost()[0] == 1
+    few = cost()[1]
+    for i in range(4):
+        commit_file(kb.repo, API, _text(kb.repo, API) + f"\n第 {i} 行\n", f"第 {i} 次改", push=True)
+    git(kb.repo, "checkout", "-qb", "side", "HEAD~1")
+    commit_file(kb.repo, API, _text(kb.repo, API) + "\n旁支\n", "旁支改")
+    git(kb.repo, "checkout", "-q", "main")
+    git(kb.repo, "merge", "-q", "-X", "ours", "-m", "合并", "side")
+    sync(kb.conn, kb.settings)
+    assert cost() == (6, few), "没有合并出来的 merge 不算"
+
+
+def test_a_merge_that_brought_in_what_you_cannot_see_hides_its_body(kb, clone_of):
+    """合并提交按带进主线的那些文件判，一次问一批也一样。"""
+    a, b = clone_of("a"), clone_of("b")
+    commit_file(b, API, _text(b, API) + "\n乙\n", "乙改接口")
+    commit_file(b, FLOW, _text(b, FLOW).replace(NOTE, NOTE + "（乙）"), "乙改流转", push=True)
+    commit_file(a, FLOW, _text(a, FLOW).replace(NOTE, NOTE + "（甲）"), "甲改流转")
+    git(a, "fetch", "-q", "origin")
+    subprocess.run(["git", "merge", "-q", "origin/main"], cwd=a, capture_output=True)
+    (a / FLOW).write_bytes(_text(b, FLOW).replace("（乙）", "（甲乙）").encode("utf-8"))
+    git(a, "add", FLOW)
+    git(a, "commit", "-qm", "合并：解决冲突\n\n接口那篇也带进来了")
+    settings = dataclasses.replace(kb.settings, kb_root=a)
+    hidden = {c["subject"]: c["body_hidden"] for c in _history(kb, "petra", "crm-业务与数据流转", settings)["commits"]}
+    assert hidden == {"合并：解决冲突": True, "乙改流转": False, "甲改流转": False, "init": True}
+    merge = _history(kb, "petra", "crm-业务与数据流转", settings)["commits"][0]
+    d = H.doc_commit_diff(kb.conn, settings, V(kb, "petra"), "crm-业务与数据流转", merge["sha"])
+    assert d["path"] == FLOW and "（甲乙）" in d["diff"] and API not in d["diff"]
+
+
 def test_not_a_git_repository_means_no_commits(kb, tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()

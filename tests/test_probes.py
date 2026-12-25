@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import threading
+
+import anyio
+import httpx
 from fastapi.testclient import TestClient
 
 from canon.core.config import Settings
@@ -16,6 +20,27 @@ def _client(tmp_path, db=None):
 def test_live_needs_no_login(tmp_path):
     with _client(tmp_path) as c:
         r = c.get("/healthz/live")
+    assert r.status_code == 200 and r.json() == {"ok": True}
+
+
+def test_live_answers_while_every_worker_thread_is_busy(tmp_path):
+    """线程池被占满（比如模型端卡住）不等于进程死了：存活探针排不上线程就超时的话，k8s 会把好好的 pod 重启掉。"""
+    app = create_app(Settings(kb_root=tmp_path / "kb", db_path=tmp_path / "var" / "index.db"))
+    gate = threading.Event()
+
+    async def go():
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(anyio.to_thread.run_sync, gate.wait)
+            await anyio.sleep(0.05)
+            try:
+                with anyio.fail_after(3):
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+                        return await c.get("/healthz/live")
+            finally:
+                gate.set()
+
+    r = anyio.run(go)
     assert r.status_code == 200 and r.json() == {"ok": True}
 
 

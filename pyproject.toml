@@ -55,6 +55,8 @@ artifacts = ["src/canon/web/static/dist/**"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["ignore::SyntaxWarning:jieba.*"]
+# 通过的用例当场删掉临时目录：全量跑一遍会留下近 1 GB，默认留三轮，下一次跑测试还得先花几十秒清理
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 target-version = "py313"

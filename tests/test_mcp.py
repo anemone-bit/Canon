@@ -284,3 +284,67 @@ def test_the_instructions_teach_the_write_flow():
         "配套技能",
     ):
         assert word in INSTRUCTIONS, word
+
+
+# ── 认证与审计都不许拖垮别人 ───────────────────────────────────
+
+
+def test_authentication_runs_off_the_event_loop(live_app, token_for, monkeypatch):
+    """认证要查库、偶尔还要写一笔 last_used。跑在事件循环里的话，写锁被占多久，全站（网页、问答、探针）就一起停多久。"""
+    import asyncio
+
+    from canon.agent import mcp_server
+
+    on_loop = []
+    real = mcp_server.resolve_api_token
+
+    def spy(conn, plain):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return real(conn, plain)
+
+    monkeypatch.setattr(mcp_server, "resolve_api_token", spy)
+    assert _rpc(live_app(), token_for("u", ["admin"]), "tools/list").status_code == 200
+    assert on_loop == [False]
+
+
+def _audit_is_stuck(monkeypatch):
+    """审计这一行怎么都写不进去：重建索引占着写锁时就是这个局面。"""
+    import sqlite3
+
+    from canon.core import audit
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(audit, "record", locked)
+
+
+def test_a_read_tool_still_answers_when_its_audit_row_cannot_be_written(live_app, token_for, monkeypatch, caplog):
+    """结果已经算出来了，不能因为少一行审计就整个丢掉；少的这一行要在日志里留个影子。"""
+    client = live_app()
+    headers = _session(client, token_for("u", ["admin"]))
+    _audit_is_stuck(monkeypatch)
+    assert _call(client, headers, "get_index")["docs"] == 9
+    assert any("审计" in r.message and "get_index" in r.message for r in caplog.records)
+
+
+def test_a_result_is_sent_once_not_twice(live_app, token_for):
+    """返回值标注是 str，SDK 默认会把同一段文字再塞进 structuredContent：双份 token，第二份还多一层转义。"""
+    client = live_app()
+    headers = _session(client, token_for("u", ["admin"]))
+    listed = client.post(
+        MCP_URL, headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+    )
+    assert all(not t.get("outputSchema") for t in _parse(listed)["result"]["tools"])
+    called = client.post(
+        MCP_URL,
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "get_index", "arguments": {}}},
+    )
+    result = _parse(called)["result"]
+    assert json.loads(result["content"][0]["text"])["docs"] == 9
+    assert result.get("structuredContent") is None

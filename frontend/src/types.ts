@@ -57,7 +57,10 @@ export interface SynonymExpansion {
 /** 检索响应：match 说明结果按什么口径召回，降级了必须展示出来 */
 export interface SearchResponse {
   query: string
+  /** 这一页有几条 */
   count: number
+  /** 一共命中多少篇，不随翻页变；老后端没有这个字段 */
+  total?: number
   match: 'all' | 'subset' | 'any'
   dropped: string[]
   /**
@@ -239,7 +242,8 @@ export interface GraphPayload {
 
 export interface HealthPayload {
   broken: { src_path: string; src_title: string; target: string; form: string; line: number }[]
-  frontmatter: { path: string; zone: string; reason: string }[]
+  /** indexed 为 false：文件读不了或解析不了、没收进索引，站上没有它的页面。老后端没有这个字段。 */
+  frontmatter: { path: string; zone: string; reason: string; indexed?: boolean }[]
   stale: { path: string; zone: string; title: string; updated: string | null; days_stale: number | null }[]
   /** 零反链：没有任何文档链得到它。生成的那一层挂在图外面时，这里会看见。 */
   orphan: { path: string; zone: string; title: string; outgoing: number }[]
@@ -298,7 +302,7 @@ export interface Proposal {
   commit_sha: string | null
   content: string
   diff: string
-  /** 已通过但没落成盘时的原因。状态停在 approved_pending_push，可重推。 */
+  /** 已通过但还没完成时的原因。状态停在 approved_pending_push，可重推。 */
   publish_error?: string | null
   /** 提交时目标文档的版本，落库时比对；旧行没有 */
   base_version?: string | null

@@ -22,6 +22,7 @@ from __future__ import annotations
 import dataclasses
 import sqlite3
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 from canon.core import audit
@@ -29,7 +30,7 @@ from canon.core.scopes import dir_for_path
 from canon.core.version import content_version
 from canon.core.zones import BadPath
 from canon.identity.access import Viewer
-from canon.indexing.gitsync import BOT_EMAIL, BOT_NAME, GitError, _git
+from canon.indexing.gitsync import BOT_EMAIL, BOT_NAME, GitError, _git, git_run
 from canon.writeback import engine, linkrewrite, proposals, readiness
 from canon.writeback.attribution import Attribution
 from canon.writeback.proposals import Proposal
@@ -226,17 +227,19 @@ def _commit_touches_proposal(root: Path, sha: str, proposal: Proposal) -> bool:
 
     create / move：核对**精确落点**——从提案自己的 zone / dir / filename 算出来
     （``proposal.target_path``），不查当前索引：索引可能已经因为这次落库而变了（陈旧）。
-    edit / delete：核对 basename 即可——``unique_filename`` 闸门保证了 basename 全库唯一，
-    这条提案改之前改之后都只可能对应这一个 basename。
+    edit / delete：按提案目标的名字核对。各目录的 README 这类重名文档，名字就是去掉 .md 的路径，
+    直接比路径；其余全库唯一（``unique_filename`` 闸门），比文件名。
     """
     touched = _touched_paths(root, sha)
     if proposal.kind in ("create", "move"):
         path = _exact_landing_path(proposal)
         return path is not None and path in touched
-    if not proposal.target_basename:
+    name = proposal.target_basename
+    if not name:
         return False
-    stems = {_path_stem(p) for p in touched}
-    return proposal.target_basename in stems
+    if "/" in name:
+        return f"{name}.md" in touched
+    return name in {_path_stem(p) for p in touched}
 
 
 def find_landed_commit(conn: sqlite3.Connection, settings, proposal: Proposal) -> str | None:
@@ -249,13 +252,16 @@ def find_landed_commit(conn: sqlite3.Connection, settings, proposal: Proposal) -
     git 本身出错（``engine.find_commit_with_trailer`` 或核对这一步的 ``GitError``）**原样
     往上抛**——这是「问不出来」，不是「没有」，调用方不能把它当「没找到」处理（不能
     ``clear_commit``、不能重新落一次）。真正的「没有」只有两种：署名压根不存在，
-    或者查到了但对不上这条提案该动的东西（八成是 id 复用）。
+    或者查到了但不是这条提案的（八成是 id 复用）：动的东西对不上，或者提案提交之前就有了。
     """
     root = Path(settings.kb_root)
     sha = engine.find_commit_with_trailer(root, "Proposal", proposal.id)
-    if sha is None:
+    if sha is None or not _commit_touches_proposal(root, sha, proposal):
         return None
-    return sha if _commit_touches_proposal(root, sha, proposal) else None
+    base = proposal.base_commit
+    if base and git_run(root, "merge-base", "--is-ancestor", sha, base).returncode == 0:
+        return None
+    return sha
 
 
 def change_for(conn: sqlite3.Connection, proposal: Proposal) -> engine.Change:
@@ -277,11 +283,16 @@ def change_for(conn: sqlite3.Connection, proposal: Proposal) -> engine.Change:
 def changeset_for(
     conn: sqlite3.Connection, proposal: Proposal, *, kb_root: Path | None = None
 ) -> engine.Changeset:
-    """提案 → 变更集。勾了 rewrite_links 的移动且给了 ``kb_root``：移动 + 各反链文档的 edit，
-    同一个变更集 = 同一个 commit。"""
+    """提案 → 变更集。给了 ``kb_root`` 的移动，它自己的相对链接按新位置重算；勾了 rewrite_links 的再加上
+    各反链文档的 edit。同一个变更集 = 同一个 commit。"""
     change = change_for(conn, proposal)
     name = Path(change.new_path or change.path).name
     body = f"理由：\n{proposal.rationale.strip()}"
+    if proposal.kind == "move" and kb_root is not None and change.new_path:
+        moved, count = linkrewrite.moved_content(conn, kb_root, source_path=change.path, new_path=change.new_path)
+        if moved is not None:
+            change = dataclasses.replace(change, content=moved)
+            body += f"\n\n正文里的 {count} 处相对链接按新位置重算了。"
     extra: tuple[engine.Change, ...] = ()
     if proposal.kind == "move" and proposal.rewrite_links and kb_root is not None and change.new_path:
         extra = tuple(
@@ -352,13 +363,24 @@ def _note_if_skipped(conn: sqlite3.Connection, proposal_id: int, result: Proposa
     """
     if result.status == wanted:
         return True
-    audit.record(
+    audit.record_done(
         conn,
         actor="system",
         action="proposal_state_skipped",
         detail={"id": proposal_id, "wanted": wanted, "actual": result.status},
     )
     return False
+
+
+def _mark_landed(
+    mark: Callable[[sqlite3.Connection, int, str], Proposal], conn: sqlite3.Connection, proposal_id: int, sha: str
+) -> Proposal:
+    """落库之后改提案状态。内容已经在库里：状态写不进去（库正忙）不能说成没落库，停在待推送，
+    worker 或重推会按署名认回来。"""
+    try:
+        return mark(conn, proposal_id, sha)
+    except sqlite3.OperationalError as exc:
+        raise PushFailed("已通过并落库，但状态没能写进数据库，稍后会自动补上", sha) from exc
 
 
 def publish(
@@ -453,7 +475,7 @@ def publish(
             if landed.pushed:
                 # 已经落库并且真的推上去了，只是暂时确认不到这次的提交号——这不是
                 # push 失败，措辞与审计动作都不能说成「没推上去」。
-                audit.record(
+                audit.record_done(
                     conn,
                     actor="system",
                     action="proposal_sha_unknown",
@@ -462,7 +484,7 @@ def publish(
                 raise PushFailed(
                     "已落库并推送成功，但暂时核实不到这次的提交号；下次重推会自动按署名找回", ""
                 )
-            audit.record(
+            audit.record_done(
                 conn,
                 actor="system",
                 action="proposal_push_failed",
@@ -471,18 +493,18 @@ def publish(
             suffix = f"：{landed.reason}" if landed.reason else ""
             raise PushFailed(f"已落库，但读不到这次的提交号{suffix}；稍后重推会按署名找回", "")
         if push and not landed.pushed:
-            committed = proposals.mark_committed(conn, proposal.id, sha)
+            committed = _mark_landed(proposals.mark_committed, conn, proposal.id, sha)
             _note_if_skipped(conn, proposal.id, committed, "approved_pending_push")
-            audit.record(
+            audit.record_done(
                 conn,
                 actor="system",
                 action="proposal_push_failed",
                 detail={"id": proposal.id, "commit": sha, "error": (landed.reason or "")[:200]},
             )
             raise PushFailed(landed.reason or "推送失败", sha)
-        merged = proposals.mark_merged(conn, proposal.id, sha)
+        merged = _mark_landed(proposals.mark_merged, conn, proposal.id, sha)
         if _note_if_skipped(conn, proposal.id, merged, "merged"):
-            audit.record(
+            audit.record_done(
                 conn,
                 actor="system",
                 action="proposal_merged",
@@ -551,9 +573,9 @@ def retry_push(conn: sqlite3.Connection, settings, proposal: Proposal, viewer: V
         return publish(
             conn, settings, proposals.clear_commit(conn, proposal.id), viewer, change_type=change_type
         )
-    merged = proposals.mark_merged(conn, proposal.id, sha)
+    merged = _mark_landed(proposals.mark_merged, conn, proposal.id, sha)
     if _note_if_skipped(conn, proposal.id, merged, "merged"):
-        audit.record(
+        audit.record_done(
             conn,
             actor="system",
             action="proposal_merged",
@@ -591,6 +613,8 @@ def mask_push_failed(exc: PushFailed, *, is_admin: bool) -> str:
     # 核实时 git 出错……），不能再拿一句定死的「没推上去」糊在前面——那句话在「其实已经推上去
     # 了」那种情况下是反的。内容已经真的落库了，非 admin 的通用提示不能说成
     # 「落库暂时失败」（GENERIC_PUBLISH_FAILURE_REASON）——那和已经发生的事实矛盾。
+    if isinstance(exc.__cause__, sqlite3.OperationalError):
+        return str(exc)  # _mark_landed 那一句：没有内部细节，也不是推送的事
     detail = f"{exc}（可以重推）"
     return readiness.public_reason(
         detail, is_admin=is_admin, generic=f"{readiness.GENERIC_PUSH_RETRY_REASON}（可以重推）"

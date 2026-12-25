@@ -23,6 +23,9 @@ from canon.web.deps import ApiViewerDep, ConnDep, SettingsDep
 
 router = APIRouter(tags=["assets"])
 
+#: 附件与站点同源：库里的 HTML / SVG 直接打开时，脚本会以看的人的身份运行。关进沙箱；嵌在文档里的图片不受影响
+SANDBOX = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+
 
 @router.get("/asset/{key:path}")
 def asset(conn: ConnDep, viewer: ApiViewerDep, settings: SettingsDep, key: str):
@@ -36,4 +39,8 @@ def asset(conn: ConnDep, viewer: ApiViewerDep, settings: SettingsDep, key: str):
     path = root.resolve() / resolved
     if not path.is_file():
         raise HTTPException(status_code=404, detail="not found")
-    return FileResponse(path)
+    response = FileResponse(path)
+    kind = response.media_type or ""
+    if "html" in kind or "xml" in kind:  # 只管跑得了脚本的：Chrome 不在沙箱里显示 PDF
+        response.headers["Content-Security-Policy"] = SANDBOX
+    return response

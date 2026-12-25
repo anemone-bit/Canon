@@ -13,7 +13,8 @@
    可能已在别的远端共享过，只停不改；
    检查用的 HEAD / 远端 sha 只解析一次、全程固定住，不重复读 ``@{u}``——否则检查和真正
    rebase 之间谁动了它，闸门就白做了；
-3. HEAD 与索引记的 commit 不一致 → 增量索引（基线不在了就全量），闸门与版本比对都基于最新状态。
+3. HEAD 与索引记的 commit 不一致，或者上次没读出来的文档现在能读了 → 增量索引（基线不在了就全量），
+   闸门与版本比对都基于最新状态。
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from canon.indexing.gitsync import (
     head_sha,
     rev_count,
 )
-from canon.indexing.indexer import IndexStats, Indexer
+from canon.indexing.indexer import IndexStats, Indexer, unread_is_back
 from canon.writeback.lock import LOCK_TIMEOUT, kb_write_lock
 
 META_SYNCED_AT = "writeback_synced_at"
@@ -61,7 +62,7 @@ class SyncResult:
 def reindex(conn, root: Path, head: str) -> tuple[str, IndexStats | None, str | None]:
     """把索引对齐到 ``head``。返回（none / incremental / full，统计，从哪个 commit 算起）。"""
     old = get_meta(conn, "commit_sha")
-    if old == head:
+    if old == head and not unread_is_back(conn, root):
         return "none", None, None
     indexer = Indexer(conn)
     if old is None:

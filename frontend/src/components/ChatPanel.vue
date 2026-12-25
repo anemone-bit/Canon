@@ -150,7 +150,7 @@ function nextReply() {
 
 async function submit() {
   const text = draft.value
-  if (!text.trim() || agent.streaming) return
+  if (!text.trim() || agent.streaming || !agent.accepts(text)) return
   draft.value = ''
   history.reset()
   toBottom()

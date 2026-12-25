@@ -6,6 +6,7 @@ import { useRoute } from 'vue-router'
 import AsyncBlock from '../components/AsyncBlock.vue'
 import EmptyState from '../components/EmptyState.vue'
 import GapsPanel from '../components/health/GapsPanel.vue'
+import MoreRows from '../components/health/MoreRows.vue'
 import SynonymsPanel from '../components/health/SynonymsPanel.vue'
 import ZoneTile from '../components/ZoneTile.vue'
 import { api } from '../api'
@@ -13,6 +14,7 @@ import { healthCards, healthTab } from '../lib/health'
 import type { HealthKey } from '../lib/health'
 import { zoneLabel } from '../lib/layout'
 import { brokenTarget } from '../lib/links'
+import { useLongList } from '../lib/longList'
 import { stepTab } from '../lib/tablist'
 import { useAsync } from '../lib/useAsync'
 import { useNav } from '../stores/nav'
@@ -26,6 +28,9 @@ import type { HealthPayload } from '../types'
  * 第五张「缺口」（知识缺口）：三栏的数据不在 /api/health/all 里，由 GapsPanel 自己取，
  * 算好卡上的数字再报上来；它一直挂着（v-show），所以不存在文档与用户报的缺失两份在进页面时就取、数字不必等点开
  * 页签；admin 的「搜不到的词」每次要复核最多 100 条，等第一次切到「缺口」才取（active）。
+ *
+ * 只画眼前这张页签的内容，长清单先画一百行：千篇的库里光「可能过时」就有七八百行。面板的外壳一直在，
+ * 页签的 aria-controls 才有东西可指。
  *
  * 第六张「同义词表」：词表在根级，接口只对看得见根目录的人带 `synonyms`，有它才有这张卡和面板。
  */
@@ -55,6 +60,11 @@ const cards = computed(() => (data.value ? healthCards(data.value, staleDays.val
 watch([cards, tab], ([list, key]) => {
   if (list.length && !list.some((c) => c.key === key)) tab.value = 'broken'
 })
+
+const broken = useLongList(() => data.value?.broken ?? [])
+const frontmatter = useLongList(() => data.value?.frontmatter ?? [])
+const stale = useLongList(() => data.value?.stale ?? [])
+const orphan = useLongList(() => data.value?.orphan ?? [])
 
 /** 库内路径 → 文档页。名字从侧栏那份清单里查（重名的不是文件名），还没到就用路径，后端也认。 */
 function docHref(path: string): string {
@@ -118,21 +128,24 @@ function onKeydown(event: KeyboardEvent) {
         </div>
 
         <section v-show="tab === 'broken'" id="broken" role="tabpanel" aria-labelledby="htab-broken">
-          <div v-if="data.broken.length" class="tablewrap">
-            <table class="table">
-              <thead>
-                <tr><th>来源</th><th>行</th><th>目标</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="(b, i) in data.broken" :key="`${b.src_path}-${b.line}-${i}`">
-                  <td><RouterLink :to="docHref(b.src_path)"><code>{{ b.src_path }}</code></RouterLink></td>
-                  <td class="num">{{ b.line }}</td>
-                  <td><code class="bad">{{ brokenTarget(b.target, b.form) }}</code></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" :title="emptyTitle('broken')" />
+          <template v-if="tab === 'broken'">
+            <div v-if="data.broken.length" class="tablewrap">
+              <table class="table">
+                <thead>
+                  <tr><th>来源</th><th>行</th><th>目标</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(b, i) in broken.rows" :key="`${b.src_path}-${b.line}-${i}`">
+                    <td><RouterLink :to="docHref(b.src_path)"><code>{{ b.src_path }}</code></RouterLink></td>
+                    <td class="num">{{ b.line }}</td>
+                    <td><code class="bad">{{ brokenTarget(b.target, b.form) }}</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" :title="emptyTitle('broken')" />
+            <MoreRows v-if="broken.rest" :rest="broken.rest" @more="broken.more" />
+          </template>
         </section>
 
         <section
@@ -141,69 +154,82 @@ function onKeydown(event: KeyboardEvent) {
           role="tabpanel"
           aria-labelledby="htab-frontmatter"
         >
-          <div v-if="data.frontmatter.length" class="tablewrap">
-            <table class="table">
-              <thead>
-                <tr><th>文档</th><th>分区</th><th>原因</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="f in data.frontmatter" :key="f.path">
-                  <td><RouterLink :to="docHref(f.path)"><code>{{ f.path }}</code></RouterLink></td>
-                  <td><span class="zonecell"><ZoneTile :zone="f.zone" :size="16" />{{ zoneLabel(f.zone) }}</span></td>
-                  <td>{{ f.reason }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <EmptyState
-            v-else
-            class="emptycard"
-            :icon="CircleCheck"
-            tone="ok"
-            :title="emptyTitle('frontmatter')"
-          />
+          <template v-if="tab === 'frontmatter'">
+            <div v-if="data.frontmatter.length" class="tablewrap">
+              <table class="table">
+                <thead>
+                  <tr><th>文档</th><th>分区</th><th>原因</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="f in frontmatter.rows" :key="f.path">
+                    <td>
+                      <!-- 没收进索引的，站上没有它的页面 -->
+                      <code v-if="f.indexed === false">{{ f.path }}</code>
+                      <RouterLink v-else :to="docHref(f.path)"><code>{{ f.path }}</code></RouterLink>
+                    </td>
+                    <td><span class="zonecell"><ZoneTile :zone="f.zone" :size="16" />{{ zoneLabel(f.zone) }}</span></td>
+                    <td>{{ f.reason }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <EmptyState
+              v-else
+              class="emptycard"
+              :icon="CircleCheck"
+              tone="ok"
+              :title="emptyTitle('frontmatter')"
+            />
+            <MoreRows v-if="frontmatter.rest" :rest="frontmatter.rest" @more="frontmatter.more" />
+          </template>
         </section>
 
         <section v-show="tab === 'stale'" id="stale" role="tabpanel" aria-labelledby="htab-stale">
-          <div v-if="data.stale.length" class="tablewrap">
-            <table class="table">
-              <thead>
-                <tr><th>文档</th><th>分区</th><th>更新</th><th>天数</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="s in data.stale" :key="s.path" class="row-stale">
-                  <td><RouterLink :to="docHref(s.path)"><code>{{ s.path }}</code></RouterLink></td>
-                  <td><span class="zonecell"><ZoneTile :zone="s.zone" :size="16" />{{ zoneLabel(s.zone) }}</span></td>
-                  <td class="num nowrap">{{ s.updated || '缺失' }}</td>
-                  <td class="num">{{ s.days_stale ?? '—' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" :title="emptyTitle('stale')" />
+          <template v-if="tab === 'stale'">
+            <div v-if="data.stale.length" class="tablewrap">
+              <table class="table">
+                <thead>
+                  <tr><th>文档</th><th>分区</th><th>更新</th><th>天数</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="s in stale.rows" :key="s.path" class="row-stale">
+                    <td><RouterLink :to="docHref(s.path)"><code>{{ s.path }}</code></RouterLink></td>
+                    <td><span class="zonecell"><ZoneTile :zone="s.zone" :size="16" />{{ zoneLabel(s.zone) }}</span></td>
+                    <td class="num nowrap">{{ s.updated || '缺失' }}</td>
+                    <td class="num">{{ s.days_stale ?? '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" :title="emptyTitle('stale')" />
+            <MoreRows v-if="stale.rest" :rest="stale.rest" @more="stale.more" />
+          </template>
         </section>
 
         <section v-show="tab === 'orphan'" id="orphan" role="tabpanel" aria-labelledby="htab-orphan">
-          <p class="lede">
-            <strong>没有任何文档链得到它</strong>，读者只能靠搜索碰上。从相关的文档里加一个链接就好。
-            各目录的 <code>README</code>、<code>index</code>、<code>00-</code> 开头的说明与根级文档是天然入口，不算在内。
-          </p>
-          <div v-if="data.orphan.length" class="tablewrap">
-            <table class="table">
-              <thead>
-                <tr><th>文档</th><th>分区</th><th>标题</th><th>出链</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="o in data.orphan" :key="o.path">
-                  <td><RouterLink :to="docHref(o.path)"><code>{{ o.path }}</code></RouterLink></td>
-                  <td><span class="zonecell"><ZoneTile :zone="o.zone" :size="16" />{{ zoneLabel(o.zone) }}</span></td>
-                  <td>{{ o.title }}</td>
-                  <td class="num">{{ o.outgoing }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" :title="emptyTitle('orphan')" />
+          <template v-if="tab === 'orphan'">
+            <p class="lede">
+              <strong>没有任何文档链得到它</strong>，读者只能靠搜索碰上。从相关的文档里加一个链接就好。
+              各目录的 <code>README</code>、<code>index</code>、<code>00-</code> 开头的说明与根级文档是天然入口，不算在内。
+            </p>
+            <div v-if="data.orphan.length" class="tablewrap">
+              <table class="table">
+                <thead>
+                  <tr><th>文档</th><th>分区</th><th>标题</th><th>出链</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="o in orphan.rows" :key="o.path">
+                    <td><RouterLink :to="docHref(o.path)"><code>{{ o.path }}</code></RouterLink></td>
+                    <td><span class="zonecell"><ZoneTile :zone="o.zone" :size="16" />{{ zoneLabel(o.zone) }}</span></td>
+                    <td>{{ o.title }}</td>
+                    <td class="num">{{ o.outgoing }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" :title="emptyTitle('orphan')" />
+            <MoreRows v-if="orphan.rest" :rest="orphan.rest" @more="orphan.more" />
+          </template>
         </section>
 
         <GapsPanel

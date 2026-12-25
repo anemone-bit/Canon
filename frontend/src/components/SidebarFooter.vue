@@ -12,11 +12,13 @@ import { useRouter } from 'vue-router'
 
 import { api } from '../api'
 import { isWriter, writebackBlocked, writebackOn } from '../lib/access'
+import { dropDrafts } from '../lib/draft'
 import { indexAge } from '../lib/indexAge'
 import { useExport } from '../lib/useExport'
 import { useAgent } from '../stores/agent'
-import { useNav } from '../stores/nav'
+import { forgetUser } from '../stores/forgetUser'
 import { useSession } from '../stores/session'
+import { useToast } from '../stores/toast'
 import { useUi } from '../stores/ui'
 import type { WritebackStatus } from '../types'
 import LoginMethodsDialog from './LoginMethodsDialog.vue'
@@ -39,7 +41,7 @@ function connect() {
 
 const store = useSession()
 const agent = useAgent()
-const nav = useNav()
+const toast = useToast()
 const router = useRouter()
 const { exporting, exportZip } = useExport()
 
@@ -76,14 +78,41 @@ const indexTitle = computed(() => {
   return `${built}内容以仓库里的 Markdown 为准`
 })
 
+/** 去登录页；返回真就是人选了留下。登录页的分块没加载出来不算：lib/staleChunk 会整页加载它，会话照断。 */
+async function staysHere(): Promise<boolean> {
+  try {
+    return !!(await router.push({ name: 'login' }))
+  } catch {
+    return false
+  }
+}
+
 async function logout() {
-  // 先清历史再断会话：localStorage 按 origin 隔离而不按人，留着就等于把自己的
-  // 会话留给下一个在这台机器上登录的人。
   const who = viewer.value?.user_id
-  if (who) agent.wipe(who)
-  await store.logout()
-  nav.reset()
-  void router.push({ name: 'login' })
+  // localStorage 按 origin 隔离而不按人，留着就等于把自己的会话留给下一个在这台机器上登录的人。没保存的底稿同理。
+  const wipe = () => {
+    if (!who) return
+    agent.wipe(who)
+    dropDrafts(who)
+  }
+  // 先走到登录页再断会话：编辑器里有没保存的字，走开前会问一句，会话没了就问不出来。人选了留下就不登出。
+  store.leaving = true
+  try {
+    if (await staysHere()) return
+    // 登录页可能正在整页加载（lib/staleChunk），这一页可能等不到登出返回，离开时先清掉
+    window.addEventListener('pagehide', wipe)
+    await store.logout()
+  } catch (error) {
+    // 会话还在，不能让人停在登录页以为已经登出了
+    toast.push(`没能登出：${error instanceof Error ? error.message : '请稍后重试'}`, 'bad')
+    if (router.currentRoute.value.name === 'login') router.back()
+    return
+  } finally {
+    store.leaving = false
+    window.removeEventListener('pagehide', wipe)
+  }
+  wipe()
+  forgetUser()
 }
 
 /**

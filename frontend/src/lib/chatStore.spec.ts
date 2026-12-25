@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 
-import { ChatStore, clearChatFor, titleFrom, toWire } from './chatStore'
+import { ChatStore, MAX_HISTORY, MAX_TEXT, clearChatFor, fitWire, sizeOf, titleFrom, toWire } from './chatStore'
 import type { ChatMessage } from './chatStore'
 
 class MemStorage implements Storage {
@@ -177,5 +177,57 @@ describe('发给服务端的形状', () => {
 
   it('没有工具名的 tool 条目直接丢掉', () => {
     expect(toWire([{ role: 'tool', tool_call_id: 'x' }])).toEqual([])
+  })
+})
+
+describe('一次发得下多少', () => {
+  /** 一问一答，中间调 tools 次工具：和 stores/agent.ts 存的先后一样，指针跟在回答后面。 */
+  const round = (n: number, tools = 0): ChatMessage[] => [
+    { role: 'user', content: `问${n}` },
+    { role: 'assistant', content: `答${n}` },
+    ...Array.from({ length: tools }, (_, i) => ({ role: 'tool' as const, tool: 'get_doc', tool_call_id: `t${n}-${i}`, args: {} })),
+  ]
+  const now: ChatMessage = { role: 'user', content: '这次问的' }
+
+  it('发得下就原样发，不说少了什么', () => {
+    const wire = [...round(1, 2), ...round(2), now]
+    expect(fitWire(wire)).toEqual({ messages: wire, cut: false })
+  })
+
+  it('正好到上限也是原样发', () => {
+    const wire = [...Array.from({ length: 99 }, (_, i) => round(i)).flat(), { role: 'user' as const, content: '没答上的' }, now]
+    expect(wire).toHaveLength(MAX_HISTORY)
+    expect(fitWire(wire).cut).toBe(false)
+  })
+
+  it('太多就从最新的往回留：从某一次提问开始，工具指针也占条数，不会剩半轮', () => {
+    // 每轮 7 条，30 轮 210 条，加上这一问
+    const wire = [...Array.from({ length: 30 }, (_, i) => round(i, 5)).flat(), now]
+    const { messages, cut } = fitWire(wire)
+    expect(cut).toBe(true)
+    expect(messages[0]).toEqual({ role: 'user', content: '问2' })
+    expect(messages).toHaveLength(28 * 7 + 1)
+    expect(messages.at(-1)).toEqual(now)
+  })
+
+  it('最近那一轮自己就太多：只剩这一问，也不发半轮', () => {
+    expect(fitWire([...round(1, MAX_HISTORY), now])).toEqual({ messages: [now], cut: true })
+  })
+
+  it('以前的某一条太长：只发开头，长度正好不超；别的不动', () => {
+    const long: ChatMessage = { role: 'assistant', content: '长'.repeat(MAX_TEXT + 5) }
+    const { messages, cut } = fitWire([{ role: 'user', content: '问' }, long, now])
+    expect(cut).toBe(true)
+    expect(sizeOf(messages[1].content!)).toBe(MAX_TEXT)
+    expect(messages[1].content).toMatch(/^长+…（太长，后面的没有发送）$/)
+    expect(messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
+    // 存在浏览器里、显示在页面上的还是整条
+    expect(long.content).toHaveLength(MAX_TEXT + 5)
+  })
+
+  it('字数和服务端一样数：一个表情算一个字，不算两个', () => {
+    const faces = '😀'.repeat(MAX_TEXT)
+    expect(sizeOf(faces)).toBe(MAX_TEXT)
+    expect(fitWire([{ role: 'user', content: faces }, now]).cut).toBe(false)
   })
 })

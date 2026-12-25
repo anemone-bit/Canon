@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -149,6 +152,87 @@ def test_revoking_an_unknown_hash_is_an_error(tmp_path, mini_kb, capsys):
     capsys.readouterr()
     assert _cli(mini_kb, db, "user", "token", "--revoke", "deadbeef") == 1
     assert "没有这个 token_hash" in capsys.readouterr().err
+
+
+def test_a_token_is_revoked_by_the_prefix_the_list_shows(tmp_path, mini_kb, capsys):
+    """列表里显示多少，照抄多少就能吊销——命令行没有别的地方看得到完整的哈希。"""
+    db = tmp_path / "i.db"
+    _cli(mini_kb, db, "user", "add", "henry", "--password", "pw-123456", "--role", "admin")
+    for name in ("laptop", "desktop"):
+        _cli(mini_kb, db, "user", "token", "henry", "--name", name)
+    capsys.readouterr()
+    _cli(mini_kb, db, "user", "token", "henry", "--list")
+    shown = next(line.split()[0] for line in capsys.readouterr().out.splitlines() if "laptop" in line)
+
+    assert _cli(mini_kb, db, "user", "token", "--revoke", shown) == 0
+    said = capsys.readouterr().out
+    assert "henry" in said and "laptop" in said, "吊销的是谁的哪一枚要说出来，吊错了当场就看得见"
+    _cli(mini_kb, db, "user", "token", "henry", "--list")
+    out = capsys.readouterr().out
+    assert "laptop" not in out and "desktop" in out
+
+
+def test_an_ambiguous_token_prefix_revokes_nothing(tmp_path, mini_kb, capsys):
+    db = tmp_path / "i.db"
+    _cli(mini_kb, db, "user", "add", "henry", "--password", "pw-123456", "--role", "admin")
+    conn = connect(db)
+    conn.executemany(
+        "INSERT INTO api_token (token_hash, username, name, created_at) VALUES (?, 'henry', ?, '2026-01-01T00:00:00+08:00')",
+        [("abcd0000" + "1" * 56, "一"), ("abcd0000" + "2" * 56, "二")],
+    )
+    capsys.readouterr()
+    assert _cli(mini_kb, db, "user", "token", "--revoke", "abcd0000") == 1
+    assert "多给几位" in capsys.readouterr().err
+    assert _cli(mini_kb, db, "user", "token", "--revoke", "abcd000") == 1, "少于 8 位多半是没抄全，不去猜"
+    assert "8 位" in capsys.readouterr().err
+    assert _cli(mini_kb, db, "user", "token", "--revoke", "") == 1, "空串不能当成「没写 --revoke」去签一枚新的"
+    assert conn.execute("SELECT count(*) FROM api_token WHERE revoked = 0").fetchone()[0] == 2
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("args", "said"),
+    [
+        (["add", "alice", "--role", "edtor"], "edtor"),
+        (["add", "  "], "username"),
+        (["role", "henry", "--role", "edtor"], "edtor"),
+        (["role", "nosuch", "--role", "dev"], "nosuch"),
+        (["passwd", "nosuch"], "nosuch"),
+        (["disable", "nosuch"], "nosuch"),
+        (["token", "nosuch"], "nosuch"),
+    ],
+)
+def test_user_command_mistakes_are_one_line_not_a_traceback(tmp_path, mini_kb, capsys, args, said):
+    db = tmp_path / "i.db"
+    _cli(mini_kb, db, "user", "add", "henry", "--password", "pw-123456", "--role", "admin")
+    capsys.readouterr()
+    assert _cli(mini_kb, db, "user", *args) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and len(err.splitlines()) == 1 and said in err
+
+
+def test_a_mistyped_role_can_be_corrected_by_running_add_again(tmp_path, mini_kb, capsys):
+    db = tmp_path / "i.db"
+    assert _cli(mini_kb, db, "user", "add", "alice", "--role", "edtor") == 1
+    assert _cli(mini_kb, db, "user", "add", "alice", "--role", "dev") == 0
+    assert "初始密码" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("extra, encoding, shown", [((), "gbk", "?未核实"), (("--json",), "utf-8", "库表结构")])
+def test_output_survives_a_code_page_that_lacks_a_character(tmp_path, mini_kb, extra, encoding, shown):
+    """中文 Windows 上输出接管道时按 GBK 编码，编不了 ⚠，整条命令就崩了。
+
+    给人看的仍按系统编码，否则接管道的中文会变乱码，编不了的字符换成 ?；给程序读的 JSON 固定 UTF-8。
+    """
+    db = tmp_path / "i.db"
+    main(["--kb-root", str(mini_kb), "--db", str(db), "index"])
+    proc = subprocess.run(
+        [sys.executable, "-m", "canon.cli", "--kb-root", str(mini_kb), "--db", str(db), "search", "库表结构", *extra],
+        capture_output=True,
+        env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "gbk"},
+    )
+    assert proc.returncode == 0, proc.stderr.decode("gbk", "replace")
+    assert shown in proc.stdout.decode(encoding)
 
 
 def test_tool_command_coerces_boolean_arguments(tmp_path, mini_kb, capsys, monkeypatch):

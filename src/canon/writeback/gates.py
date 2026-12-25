@@ -21,16 +21,19 @@ import re
 import sqlite3
 import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from typing import Any, Sequence
+from dataclasses import dataclass, field, replace
+from functools import cached_property
+from typing import Any, NamedTuple, Sequence
 
 from canon.core.layout import CONFIG_NAME, FREE, Layout, is_guide, is_index_page, layout_of
 from canon.core.scopes import ROOT, dir_for_path
 from canon.core.zones import BadPath, normalize_rel_path, path_in_zone
 from canon.identity.access import Viewer
 from canon.parse.frontmatter import parse_frontmatter
-from canon.parse.markdown_scan import extract_relative_links, extract_wiki_links
+from canon.parse.links import loses_short_name, twins_of
+from canon.parse.markdown_scan import WikiLink, extract_relative_links, extract_wiki_links
 from canon.query.docs import find_asset, get_doc, visible_basenames
+from canon.query.export import _reassemble
 
 GATES = (
     "path_allowed",
@@ -68,6 +71,13 @@ def _stem(path: str) -> str:
     return name[:-3] if name.lower().endswith(".md") else name
 
 
+def basename_at(conn: sqlite3.Connection, path: str) -> str:
+    """这个路径上的文档在索引里叫什么。重名的几篇（各目录的 README）只有最浅的那篇用文件名，其余用完整
+    路径，拿文件名去问会问到另一篇头上。还没进索引的（正要新建的）才退回文件名。"""
+    row = conn.execute("SELECT basename FROM doc WHERE path = ? AND visibility = 'public'", (path,)).fetchone()
+    return row["basename"] if row is not None else _stem(path)
+
+
 @dataclass(frozen=True, slots=True)
 class GateItem:
     """变更集里的一项。路径一律是规范化后的库内相对路径，正文一律 LF。"""
@@ -77,11 +87,11 @@ class GateItem:
     basename: str
     #: 现位置；create 是新位置；提案的目标已不在索引里时为 None
     path: str | None
-    #: edit / create 的新全文
+    #: edit / create 的新全文；move 是搬过去之后的全文（None = 不知道，按索引里那一版算）
     content: str | None = None
     #: move 的新位置
     new_path: str | None = None
-    #: edit 的原文（引擎从磁盘读）；None 时闸门退回索引
+    #: edit / move 的原文（引擎从磁盘读）；None 时闸门退回索引
     old_text: str | None = None
 
     @property
@@ -96,7 +106,8 @@ class GateItem:
 
     @property
     def renamed(self) -> bool:
-        return self.op == "move" and self.new_basename != self.basename
+        """文件名变了，只换目录不算。重名文档的 basename 是完整路径，要拿文件名比。"""
+        return self.op == "move" and self.new_basename != _stem(self.path or self.basename)
 
     @property
     def where(self) -> str | None:
@@ -108,7 +119,16 @@ class GateItem:
         return self.landing or self.path or self.basename
 
 
-@dataclass(frozen=True, slots=True)
+class _Ref(NamedTuple):
+    """本变更集动过的文档里，改完之后的一处链接。"""
+
+    src: GateItem
+    form: str
+    target: str
+    line: int
+
+
+@dataclass(frozen=True)  # 不带 slots：下面几个集合每一项都要用，cached_property 只算一次
 class GateContext:
     viewer: Viewer
     items: tuple[GateItem, ...]
@@ -116,11 +136,20 @@ class GateContext:
     check_write: bool = True
     #: 按哪一版规范判。None = 索引所依据的那一版；推送改了 ``canon.toml`` 时由钩子给推上来的那一版
     layout: Layout | None = None
+    #: 解析过的正文里的普通链接，见 ``links``
+    _links: dict[tuple[str, str], list[WikiLink]] = field(default_factory=dict, repr=False, compare=False)
+
+    def links(self, body: str, path: str) -> list[WikiLink]:
+        """位于 ``path`` 的这段正文里的普通链接。几道闸门都要看同一篇，只解析一遍。"""
+        key = (body, path)
+        if key not in self._links:
+            self._links[key] = extract_relative_links(body, path)
+        return self._links[key]
 
     def rules(self, conn: sqlite3.Connection) -> Layout:
         return self.layout if self.layout is not None else layout_of(conn)
 
-    @property
+    @cached_property
     def created(self) -> set[str]:
         """本变更集新出现的 basename：新建的、改名得到的。"""
         out: set[str] = set()
@@ -131,26 +160,62 @@ class GateContext:
                 out.add(it.new_basename)
         return out
 
-    @property
+    @cached_property
     def removed(self) -> set[str]:
         """本变更集之后不再存在的 basename：删掉的、改名移走的。"""
         return {it.basename for it in self.items if it.op == "delete" or it.renamed}
 
-    @property
+    @cached_property
     def names(self) -> set[str]:
         return {it.basename for it in self.items} | {it.new_basename for it in self.items}
 
-    @property
+    @cached_property
     def paths(self) -> set[str]:
         return {p for it in self.items for p in (it.path, it.new_path) if p}
 
-    @property
-    def edited(self) -> dict[str, str]:
-        return {it.path: it.content for it in self.items if it.op == "edit" and it.path and it.content is not None}
+    @cached_property
+    def landings(self) -> set[str]:
+        """本变更集之后有文档的位置：改的、新建的、搬到的。"""
+        return {it.landing for it in self.items if it.op != "delete" and it.landing}
 
-    @property
+    @cached_property
+    def vacated(self) -> set[str]:
+        """本变更集之后空出来的位置：删掉的、搬走的。"""
+        return {it.path for it in self.items if it.op in ("delete", "move") and it.path} - self.landings
+
+    @cached_property
     def deleted_paths(self) -> set[str]:
         return {it.path for it in self.items if it.op == "delete" and it.path}
+
+    @cached_property
+    def recreated(self) -> set[str]:
+        """新建的那几篇的名字。同一次改动里删一篇、在别处新建同名的一篇 = 搬家（git 看着不像才没认成
+        改名），``[[名字]]`` 照样有着落。各目录的 README 不算：重名的是另一篇。"""
+        return {it.basename for it in self.items if it.op == "create" and not is_index_page(it.path or "")}
+
+    @cached_property
+    def rewritten(self) -> set[str]:
+        """正文以变更集为准的文档（按原来的位置）：索引里记的链接对它们已经过时。"""
+        return {it.path for it in self.items if it.op in ("edit", "move") and it.path and it.content is not None}
+
+    @cached_property
+    def outgoing(self) -> tuple[dict[str, list[_Ref]], dict[str, list[_Ref]]]:
+        """``rewritten`` 那些文档改完、搬完之后指向哪里：（相对链接按库内路径, wiki 链接按末段名字）。
+
+        整个变更集只解析一遍：逐项重扫的话，N 篇一起搬就是 N² 次全文解析。
+        """
+        by_path: dict[str, list[_Ref]] = {}
+        by_name: dict[str, list[_Ref]] = {}
+        for it in sorted(self.items, key=lambda i: i.path or ""):
+            if it.path not in self.rewritten or not it.landing:
+                continue
+            _, body = parse_frontmatter(it.content or "")
+            for ln in self.links(body, it.landing):
+                by_path.setdefault(ln.target, []).append(_Ref(it, ln.form, ln.target, ln.line))
+            for ln in extract_wiki_links(body):
+                if ln.form in ("bare", "path") and ln.target:
+                    by_name.setdefault(ln.target.rsplit("/", 1)[-1], []).append(_Ref(it, ln.form, ln.target, ln.line))
+        return by_path, by_name
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,24 +534,32 @@ def _link_targets(text: str) -> set[str]:
     }
 
 
-def _relative_targets(text: str, path: str | None) -> set[str]:
-    """普通 markdown 链接指向的库内 .md（完整路径）。附件与目录不查：站内传不了附件，提交时也许还没推上来。"""
+def _relative_targets(ctx: GateContext, text: str, path: str | None) -> dict[str, str]:
+    """普通 markdown 链接指向的库内 .md：{地址原文: 完整路径}。附件与目录不查：站内传不了附件，提交时也许还没推上来。"""
     if not path:
-        return set()
-    return {ln.target for ln in extract_relative_links(text, path) if ln.target.lower().endswith(".md")}
+        return {}
+    return {ln.raw: ln.target for ln in ctx.links(text, path) if ln.target.lower().endswith(".md")}
 
 
 def gate_links_resolve(conn: sqlite3.Connection, item: GateItem, ctx: GateContext) -> GateResult:
     """只查**新增**的链接，文档原有的断链不该让一次无关修改过不去。
 
+    换了目录的，正文一个字没动，相对链接也会指到别处去：搬过去才断的同样算新增。
     已知集合 = 索引里可见的 basename − 本变更集删掉 / 改名移走的 + 本变更集新建 / 改名得到的。
     """
-    if item.op not in _CONTENT_OPS:
+    if item.op not in _CONTENT_OPS and (item.op != "move" or item.content is None):
         return _skip("links_resolve", item.op)
+
+    def missing(path: str) -> bool:
+        return get_doc(conn, viewer=ctx.viewer, path=path) is None
+
     _, body = parse_frontmatter(item.content or "")
     proposed = _link_targets(body)
-    relative = _relative_targets(body, item.where)
-    if item.op == "edit":
+    hrefs = _relative_targets(ctx, body, item.where)
+    if item.op == "move" and not proposed and not hrefs:
+        return _skip("links_resolve", item.op)
+    relative = set(hrefs.values())
+    if item.op != "create":
         old_body = None
         if item.old_text is not None:
             _, old_body = parse_frontmatter(item.old_text)
@@ -499,12 +572,19 @@ def gate_links_resolve(conn: sqlite3.Connection, item: GateItem, ctx: GateContex
                 old_body = row["body"]
         if old_body is not None:
             proposed -= _link_targets(old_body)
-            relative -= _relative_targets(old_body, item.where)
+            was = _relative_targets(ctx, old_body, item.path)
+            relative = {
+                target
+                for href, target in hrefs.items()
+                if target not in was.values() and not (href in was and missing(was[href]))
+            }
     if not proposed and not relative:
         return GateResult("links_resolve", True, "error", "没有新增链接")
 
-    known = (set(visible_basenames(conn, viewer=ctx.viewer)) - ctx.removed) | ctx.created
     broken = []
+    known: set[str] = set()
+    if proposed:
+        known = (set(visible_basenames(conn, viewer=ctx.viewer)) - ctx.removed) | ctx.created
     for target in sorted(proposed):
         stem = target.rsplit("/", 1)[-1]
         if target in known or stem in known:
@@ -512,31 +592,61 @@ def gate_links_resolve(conn: sqlite3.Connection, item: GateItem, ctx: GateContex
         if find_asset(conn, target, viewer=ctx.viewer) is not None:
             continue
         broken.append(f"[[{target}]]")
-    gone = ctx.deleted_paths | {it.path for it in ctx.items if it.op == "move" and it.path}
-    landing = {it.landing for it in ctx.items if it.landing}
-    for target in sorted(relative - landing):
-        doc = get_doc(conn, viewer=ctx.viewer, path=target)
-        if doc is None or target in gone:
-            broken.append(target)
+    broken += [t for t in sorted(relative - ctx.landings) if t in ctx.vacated or missing(t)]
     if broken:
-        return GateResult(
-            "links_resolve",
-            False,
-            "error",
-            "新增链接解析不到，不许制造新断链：" + "、".join(broken),
-        )
+        what = "换了位置之后有链接解析不到" if item.op == "move" else "新增链接解析不到"
+        return GateResult("links_resolve", False, "error", f"{what}，不许制造新断链：" + "、".join(broken))
     return GateResult("links_resolve", True, "error", f"{len(proposed) + len(relative)} 条新增链接全部可解析")
 
 
 # ── 5. 不许引用受保护目录 ────────────────────────────────────────
 
 
+def _refs_into(directory: str, text: str, linked: set[str]) -> set[str]:
+    """这篇里 ``directory`` 下的路径（小写）：链接指到的（``linked``），和字面写出来的。
+
+    字面的只认从库根算起的（``目录/…``、``/目录/…``）和相对写法（``../目录/…``）：前面还连着别的路径段的
+    ``/run/secrets/…``、``/api/chr/…`` 不是库内路径。
+    """
+    inside = f"{directory.lower()}/"
+    word = r"a-z0-9_.~%@\\/-"
+    pattern = (
+        rf"(?:(?<=\./)|(?<![{word}])|(?<![)}}>{word}])/)"
+        rf"({re.escape(inside)}[^\s()\[\]<>\"'`|，。；、）】》]*)"
+    )
+    return {t for t in linked if f"{t}/".startswith(inside)} | set(re.findall(pattern, text.lower()))
+
+
+def _old_content(conn: sqlite3.Connection, item: GateItem) -> str:
+    """改之前的全文：引擎从磁盘读的优先，提案提交时退回索引；新建的没有。"""
+    if item.op == "create":
+        return ""
+    if item.old_text is not None:
+        return item.old_text
+    row = conn.execute(
+        "SELECT frontmatter, body, fm_present FROM doc WHERE basename = ? AND visibility = 'public'",
+        (item.basename,),
+    ).fetchone()
+    return _reassemble(row) if row is not None else ""
+
+
 def gate_no_sensitive(conn: sqlite3.Connection, item: GateItem, ctx: GateContext) -> GateResult:
-    """受保护目录的内容不许被别的文档引用——写出路径也不行，那等于把目录里有什么说了出去。"""
-    if item.op not in _CONTENT_OPS:
+    """受保护目录的内容不许被别的文档引用——写出路径也不行，那等于把目录里有什么说了出去。
+
+    只查**新增**的：原文就有的，不该让一次无关修改过不去（与上一道同一个道理）。
+    """
+    if item.op not in _CONTENT_OPS and (item.op != "move" or item.content in (None, item.old_text)):
         return _skip("no_sensitive", item.op)
-    content = (item.content or "").lower()
-    hits = [p for p in ctx.rules(conn).protected if f"{p.lower()}/" in content]
+    protected = ctx.rules(conn).protected
+    if not protected:
+        return GateResult("no_sensitive", True, "error", "没有引用受保护目录")
+
+    def linked(text: str, path: str | None) -> set[str]:
+        return {ln.target.lower() for ln in ctx.links(parse_frontmatter(text)[1], path or "")}
+
+    new, old = item.content or "", _old_content(conn, item)
+    new_links, old_links = linked(new, item.where), linked(old, item.path)
+    hits = [p for p in protected if _refs_into(p, new, new_links) - _refs_into(p, old, old_links)]
     if hits:
         return GateResult(
             "no_sensitive", False, "error", f"不许引用受保护目录的内容：{'、'.join(f'{p}/' for p in hits)}"
@@ -607,32 +717,38 @@ def _inbound(conn: sqlite3.Connection, basename: str) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def _still_links(
-    content: str,
-    basename: str,
-    *,
-    name_gone: bool,
-    new_target: str | None = None,
-    path: str = "",
-    old_path: str | None = None,
-) -> list[int]:
-    """改写后的正文里还有哪几行指着它。名字没了（删除、改名）→ 裸名和路径形式都算；
-    只换目录 → 只有写了路径的才断。已经改指移动后新位置的（一起改写反链）不算。
-    普通的相对链接按路径认：还指着 ``old_path`` 就是断的。"""
-    _, body = parse_frontmatter(content)
-    lines = [ln.line for ln in extract_relative_links(body, path) if old_path and ln.target == old_path]
-    for link in extract_wiki_links(body):
-        if link.form not in ("bare", "path") or not link.target:
-            continue
-        if link.target.rsplit("/", 1)[-1] != basename:
-            continue
-        target = link.target[:-3] if link.target.endswith(".md") else link.target
-        if new_target is not None and target == new_target:
-            continue
-        if not name_gone and link.form != "path":
-            continue
-        lines.append(link.line)
-    return lines
+def _written_refs(conn: sqlite3.Connection, item: GateItem, ctx: GateContext, *, name_gone: bool) -> list[_Ref]:
+    """本变更集动过的文档里，改完、搬完之后还指着这篇原来位置的链接。
+
+    名字没了（删除、改名）→ 裸名和路径形式都算；只换目录 → 只有写了路径的才断。写着别的位置、而那里
+    确实有文档的（移动后的新位置、重名的另一篇）不算。
+    """
+    by_path, by_name = ctx.outgoing
+    here = (item.path or "").removesuffix(".md")
+    refs = [r for r in by_path.get(item.path or "", ()) if item.path in ctx.vacated]
+    for r in by_name.get(item.basename.rsplit("/", 1)[-1], ()):
+        if r.form == "bare":
+            if name_gone and r.target == item.basename:
+                refs.append(r)
+        elif r.target == here or (r.target.rsplit("/", 1)[-1] == item.basename and not _doc_at(conn, ctx, f"{r.target}.md")):
+            refs.append(r)
+    return [r for r in refs if r.src.path != item.path]
+
+
+def _name_taken_over(conn: sqlite3.Connection, item: GateItem, ctx: GateContext) -> bool:
+    """只换了目录，但整个变更集落库之后，短名字归了另一篇重名的（根目录的 README 往下搬）。"""
+    if item.op != "move" or not item.path or not item.new_path:
+        return False
+    name = _stem(item.new_path)
+    stay = {t for t in twins_of(conn, item.path) if f"{t}.md" not in ctx.vacated}
+    come = {p.removesuffix(".md") for p in ctx.landings if p != item.new_path and _stem(p) == name}
+    return loses_short_name(item.basename, item.new_path, stay | come)
+
+
+def _doc_at(conn: sqlite3.Connection, ctx: GateContext, path: str) -> bool:
+    if path in ctx.landings:
+        return True
+    return conn.execute("SELECT 1 FROM doc WHERE path = ? AND visibility = 'public'", (path,)).fetchone() is not None
 
 
 def gate_inbound_links(conn: sqlite3.Connection, item: GateItem, ctx: GateContext) -> GateResult:
@@ -643,10 +759,11 @@ def gate_inbound_links(conn: sqlite3.Connection, item: GateItem, ctx: GateContex
     断链，而闸门 4 拦的正是「不许制造新断链」。
 
     移动分两种，断的东西不一样：只换目录、不改名时，裸名链接按 basename 解析不受影响，只有
-    写了路径的会断；改名时 basename 就是解析键，所有反链一起断。
+    写了路径的会断；改名时 basename 就是解析键，所有反链一起断。根目录的 README 往下搬也算改名：
+    短名字会让给另一篇 README，``[[README]]`` 就悄悄指错了。
 
-    变更集语义：本变更集改过的文档按**改写之后**的正文数，删掉的文档不再算——
-    「改名 + 改完全部反链」放在同一个变更集里就能过，漏一处就拦。
+    变更集语义：先套用本变更集里的全部改动再数。改过的文档按**改写之后**的正文，搬走的按**新位置**算它的
+    相对链接，删掉的不再算——「改名 + 改完全部反链」「整个目录一起搬」放在同一个变更集里就能过，漏一处就拦。
 
     呈现上有个坑：引用方可能在提案人看不到的目录里。**点出数量，但只报看得见的那些**——
     硬墙不能因为一道闸门就开个缝。
@@ -656,26 +773,16 @@ def gate_inbound_links(conn: sqlite3.Connection, item: GateItem, ctx: GateContex
     basename = (item.basename or "").strip()
     if not basename:
         return GateResult("inbound_links", False, "error", "没有给出目标文档")
-    name_gone = item.op == "delete" or item.renamed
-    edited = ctx.edited
-    gone = ctx.deleted_paths
+    name_gone = item.renamed or (item.op == "delete" and basename not in ctx.recreated) or _name_taken_over(conn, item, ctx)
     refs: list[tuple[str, str, int]] = []
     for r in _inbound(conn, basename):
-        if r["path"] in edited or r["path"] in gone:
+        if r["path"] in ctx.rewritten or r["path"] in ctx.deleted_paths:
             continue
         if not name_gone and r["form"] not in ("path", "rel"):
             continue
         refs.append((r["src"], r["dir"], r["line"]))
-    new_target = None
-    if item.op == "move" and item.new_path:
-        new_target = item.new_path[:-3] if item.new_path.endswith(".md") else item.new_path
-    for path, content in sorted(edited.items()):
-        if _stem(path) == basename:
-            continue
-        for line in _still_links(
-            content, basename, name_gone=name_gone, new_target=new_target, path=path, old_path=item.path
-        ):
-            refs.append((_stem(path), dir_for_path(path), line))
+    for ref in _written_refs(conn, item, ctx, name_gone=name_gone):
+        refs.append((ref.src.basename, dir_for_path(ref.src.landing or ""), ref.line))
     if not refs:
         if not name_gone:
             return GateResult(
@@ -767,12 +874,13 @@ def item_from_proposal(conn: sqlite3.Connection, proposal: dict[str, Any]) -> Ga
         return GateItem("create", basename, path, content=proposal.get("content") or "")
     basename = (proposal.get("target_basename") or "").strip()
     row = conn.execute(
-        "SELECT path FROM doc WHERE basename = ? AND visibility = 'public' ORDER BY path LIMIT 1",
+        "SELECT path, frontmatter, body, fm_present FROM doc "
+        "WHERE basename = ? AND visibility = 'public' ORDER BY path LIMIT 1",
         (basename,),
     ).fetchone()
     path = row["path"] if row is not None else None
     if kind == "move":
-        name = (proposal.get("target_filename") or f"{basename}.md").strip()
+        name = (proposal.get("target_filename") or f"{_stem(path or basename)}.md").strip()
         if not name.endswith(".md"):
             name = f"{name}.md"
         zone = proposal.get("target_zone") or (layout_of(conn).zone_for(path) if path else "")
@@ -780,7 +888,16 @@ def item_from_proposal(conn: sqlite3.Connection, proposal: dict[str, Any]) -> Ga
             new_path = path_in_zone(zone, proposal.get("target_dir"), name)
         except BadPath:
             new_path = None
-        return GateItem("move", basename, path, new_path=new_path)
+        if row is None or new_path is None:
+            return GateItem("move", basename, path, new_path=new_path)
+        # 落库时它自己的相对链接会按新位置重写，闸门照重写之后的样子判
+        from canon.writeback import linkrewrite  # linkrewrite 依赖引擎，引擎依赖本模块
+
+        old = _reassemble(row)
+        moved, _ = linkrewrite.rebase_links(
+            old, old_path=path, new_path=new_path, exists=linkrewrite.exists_in_index(conn)
+        )
+        return GateItem("move", basename, path, content=moved, new_path=new_path, old_text=old)
     if kind == "delete":
         return GateItem("delete", basename, path)
     return GateItem("edit", basename, path, content=proposal.get("content") or "")

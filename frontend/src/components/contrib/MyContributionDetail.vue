@@ -9,15 +9,17 @@
  *
  * 出错一律把后端那句话原样给人看，理由框里的字留着。409 先重取详情：撤回时状态没变，就是另一位审核人正在采纳
  * 这条（LANDING_BUSY 占位，最多 10 分钟），给「重试」（不再问一遍确认）与「刷新」；状态变了就只显示原因。
+ * 等返回的时候人已经点开了别的：只提示、重拉列表，不碰眼前这一条。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, inject, nextTick, reactive, ref, watch } from 'vue'
 
 import AskDialog from '../AskDialog.vue'
 import AsyncBlock from '../AsyncBlock.vue'
 import DiffView from '../DiffView.vue'
 import ContributionBody from './ContributionBody.vue'
 import ContributionTimeline from './ContributionTimeline.vue'
-import { ApiError, api } from '../../api'
+import { LIST_CHANGED } from './listChanged'
+import { ApiError, Unauthorized, api } from '../../api'
 import {
   type ActionButton,
   buttonsFor,
@@ -27,6 +29,7 @@ import {
   typeLabel,
   when,
 } from '../../lib/contributions'
+import { useStillHere } from '../../lib/stillHere'
 import { useAsync } from '../../lib/useAsync'
 import { useSession } from '../../stores/session'
 import { useToast } from '../../stores/toast'
@@ -37,6 +40,8 @@ const emit = defineEmits<{ seen: [key: string]; changed: [] }>()
 
 const session = useSession()
 const toast = useToast()
+const visit = useStillHere(() => props.id)
+const listChanged = inject(LIST_CHANGED, () => emit('changed'))
 
 const { data, loading, error, reload } = useAsync<ContributionDetail>(() => api.contribution(props.id), {
   watch: () => props.id,
@@ -53,7 +58,9 @@ const needsNote = computed(() => buttons.value.some((b) => b.needsNote))
 const status = computed(() => (data.value ? statusBadge(data.value.status) : null))
 
 const note = ref('')
-const busy = ref(false)
+/** 正在等返回的条目：各等各的。 */
+const acting = reactive(new Set<number>())
+const busy = computed(() => acting.has(props.id))
 const actError = ref('')
 /** 撤回撞上「另一位审核人正在采纳」（LANDING_BUSY）：可以原样再来一次的那个动作 */
 const retryable = ref<ActionButton | null>(null)
@@ -83,6 +90,7 @@ function retryLast() {
 async function act(b: ActionButton, confirmed = false) {
   const c = data.value
   if (!c || busy.value) return
+  const here = visit()
   const text = note.value.trim()
   if (b.needsNote && !text) {
     actError.value = `${b.label}要写理由。`
@@ -95,39 +103,46 @@ async function act(b: ActionButton, confirmed = false) {
       confirmLabel: '撤回',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || !here()) return
   }
-  busy.value = true
+  acting.add(c.id)
   actError.value = ''
   retryable.value = null
   try {
     const verb = b.action as ContributionVerb
     await api.contributionAct(c.id, verb, b.needsNote ? { note: text } : {})
-    note.value = ''
     toast.push(doneText(verb), 'ok')
-    emit('changed')
-    await reload()
+    listChanged()
     void session.refresh()
+    if (!here()) return
+    note.value = ''
+    await reload()
     // 原来那颗键多半没了：焦点交给标题，不掉到 <body>
     await nextTick()
-    headEl.value?.focus()
+    if (here()) headEl.value?.focus()
   } catch (err) {
-    actError.value = err instanceof ApiError ? err.message : '操作失败'
+    const why = err instanceof ApiError ? err.message : '操作失败'
+    if (!here()) {
+      // 会话没了的那一种不必说：人已经在登录页了
+      if (!(err instanceof Unauthorized)) toast.push(`贡献 #${c.id}：${why}`, 'bad', true)
+      return
+    }
+    actError.value = why
     // 409：先按最新的详情把页面换掉。撤回时状态没变 = 另一位审核人正在采纳（LANDING_BUSY），过一会儿能再试
     if (err instanceof ApiError && err.status === 409) {
       const before = c.status
       await reload()
-      if (b.action === 'withdraw' && data.value?.status === before) retryable.value = b
+      if (here() && b.action === 'withdraw' && data.value?.status === before) retryable.value = b
     }
   } finally {
-    busy.value = false
+    acting.delete(c.id)
   }
 }
 </script>
 
 <template>
   <div class="minedetail">
-    <AsyncBlock :loading="loading && !data" :error="error" :rows="6" width="none" @retry="reload">
+    <AsyncBlock :loading="loading && data?.id !== id" :error="error" :rows="6" width="none" @retry="reload">
       <article v-if="data" class="mine">
         <header class="chead">
           <h2 ref="headEl" tabindex="-1" class="ctitle">

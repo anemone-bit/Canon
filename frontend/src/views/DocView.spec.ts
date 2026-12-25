@@ -73,7 +73,7 @@ function relatedDocs(): RelatedDocs {
 
 let wrapper: VueWrapper | null = null
 
-async function mountDoc() {
+async function mountDoc(path = '/doc/account') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -82,7 +82,7 @@ async function mountDoc() {
       { path: '/graph', name: 'graph', component: Blank },
     ],
   })
-  await router.push('/doc/account')
+  await router.push(path)
   await router.isReady()
   wrapper = mount(DocView, { attachTo: document.body, global: { plugins: [router] } })
   await flushPromises()
@@ -113,6 +113,40 @@ afterEach(() => {
   window.getSelection()?.removeAllRanges()
   wrapper?.unmount()
   wrapper = null
+})
+
+describe('带小节的链接', () => {
+  const HEADING = '错误码（对外）、`重试` 说明'
+  const ANCHOR = '错误码对外重试-说明'
+
+  beforeEach(() => {
+    const d = detail()
+    d.html += `<h2 id="${ANCHOR}">错误码</h2>`
+    d.sections.push({ heading: HEADING, level: 2, line: 7, anchor: ANCHOR })
+    doc.mockResolvedValue(d)
+  })
+
+  it('问答出处的 # 后面是标题原文：换成正文里真正的锚点（不添一条历史），查询串留着', async () => {
+    const { router } = await mountDoc(`/doc/account?from=ask#${encodeURIComponent('错误码（对外）、重试 说明')}`)
+    expect(router.currentRoute.value.hash).toBe(`#${ANCHOR}`)
+    expect(router.currentRoute.value.query).toEqual({ from: 'ask' })
+    expect(router.currentRoute.value.params.basename).toBe('account')
+  })
+
+  it('停在本篇时再点一条出处（只换 #）也对得上', async () => {
+    const { router } = await mountDoc()
+    await router.push({ path: '/doc/account', hash: `#${HEADING}` })
+    await flushPromises()
+    expect(router.currentRoute.value.hash).toBe(`#${ANCHOR}`)
+  })
+
+  it('本来就是锚点、或者没有这一节：地址不动', async () => {
+    const { router } = await mountDoc('/doc/account#db')
+    expect(router.currentRoute.value.hash).toBe('#db')
+    await router.push({ path: '/doc/account', hash: '#没有这一节' })
+    await flushPromises()
+    expect(router.currentRoute.value.hash).toBe('#没有这一节')
+  })
 })
 
 describe('文档页右栏的关联', () => {

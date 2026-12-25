@@ -10,12 +10,13 @@ import datetime
 import io
 import json
 import sqlite3
-from collections.abc import Iterator
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Iterator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from canon.core.audit import now_iso
-from canon.core.db import get_meta, rebuild_transaction, set_meta
+from canon.core.db import META_INDEX_REV, META_SKIPPED, META_UNREAD, get_meta, rebuild_transaction, set_meta
 from canon.core.layout import (
     CONFIG_NAME,
     FREE,
@@ -34,15 +35,20 @@ from canon.core.scopes import dir_for_path
 from canon.core.version import content_version
 from canon.core.zones import normalize_rel_path
 from canon.indexing.gitsync import GitError, changed_markdown, git_times
+from canon.indexing.passes import count_terms, extract_links, store_links, store_terms
+from canon.indexing.storable import storable, whole_text
 from canon.parse.frontmatter import evidence_category, iso_date, parse_frontmatter, scalar
-from canon.parse.links import assign_basenames, rebuild_links
+from canon.parse.links import assign_basenames
 from canon.parse.markdown_scan import extract_title
 from canon.parse.structure import rebuild_structure
-from canon.parse.synonyms import SYNONYM_DOC_PATH, Parsed, prepare_synonyms, store_synonyms
+from canon.parse.synonyms import SYNONYM_DOC_PATH, prepare_synonyms, store_synonyms
 from canon.parse.tags import rebuild_tags
-from canon.parse.terms import rebuild_terms
-from canon.parse.tokenizer import tokenize
+from canon.parse.tokenizer import TOKENIZER_REV, tokenize
 from canon.query.services import rebuild_services
+
+#: 索引按哪一版规则建的。没变的文档沿用上一轮的结果，所以规则变了要整库重算一遍（``is_current`` 说不是，
+#: 启动时就重建）：分词改了动 ``TOKENIZER_REV``，标题、链接、代码块这些解析规则改了把前面的数加一
+INDEX_REV = f"1.{TOKENIZER_REV}"
 
 #: ``visibility`` 列唯一会写的值；读路径上 ``visibility = 'public'`` 是硬条件。
 PUBLIC = "public"
@@ -91,6 +97,18 @@ _DOC_COLUMNS = (
 )
 
 
+_UPSERT = (
+    f"INSERT INTO doc ({', '.join(_DOC_COLUMNS)}) VALUES ({', '.join(':' + c for c in _DOC_COLUMNS)}) "
+    "ON CONFLICT(path, visibility) DO UPDATE SET "
+    + ", ".join(f"{c} = excluded.{c}" for c in _DOC_COLUMNS if c not in ("path", "visibility"))
+)
+
+#: 判断一篇变没变要比的列。正文由 ``content_sha`` 代表；``basename`` 重名时会被 ``assign_basenames`` 改写，每轮都重算
+_COMPARED = tuple(c for c in _DOC_COLUMNS if c not in ("body", "basename"))
+
+_NOT_UTF8 = "名字不是 UTF-8 编码，收不进来；改个名字就好"
+
+
 @dataclass(frozen=True, slots=True)
 class IndexStats:
     docs: int = 0
@@ -101,6 +119,37 @@ class IndexStats:
     errors: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class _Doc:
+    """一篇要写进库的文档。``fts`` 是 None：库里那行全文索引就是对的，不用动。"""
+
+    row: dict
+    fts: tuple[str, str] | None
+
+
+class Files(NamedTuple):
+    """库里的文件，路径都从库根算起。"""
+
+    markdown: list[str]
+    #: 附件：路径 → 文件名
+    assets: dict[str, str]
+    #: 名字存不下的文件（文档、附件都算）与原因
+    misnamed: list[tuple[str, str]]
+
+
+class _Skip(Exception):
+    """这一篇收不进来，消息是给人看的原因。"""
+
+
+class _Unreadable(_Skip):
+    """文件暂时读不了，内容未必有毛病。"""
+
+
+def is_current(conn: sqlite3.Connection) -> bool:
+    """索引是不是按现在这版规则建的。"""
+    return get_meta(conn, META_INDEX_REV) == INDEX_REV
+
+
 def parse_doc(rel_path: str, text: str, layout: Layout = FREE) -> dict:
     """把一篇 md 的原文变成 doc 表的一行（纯函数，不碰 IO）。"""
     path = normalize_rel_path(rel_path)
@@ -108,7 +157,7 @@ def parse_doc(rel_path: str, text: str, layout: Layout = FREE) -> dict:
     if basename.endswith(".md"):
         basename = basename[:-3]
     fm, body = parse_frontmatter(text)
-    data = fm.data
+    data, unstorable = storable(fm.data)
     evidence = scalar(data.get("evidence"))
     category = evidence_category(evidence)
     updated = iso_date(data.get("updated"))
@@ -123,7 +172,7 @@ def parse_doc(rel_path: str, text: str, layout: Layout = FREE) -> dict:
         "service": scalar(data.get("service")),
         "frontmatter": json.dumps(data, ensure_ascii=False, default=str),
         "fm_present": int(fm.present),
-        "fm_error": fm.error,
+        "fm_error": fm.error or unstorable,
         "evidence": evidence,
         "evidence_cat": category,
         "kind": layout.kind_for(path, data.get("kind")),
@@ -174,6 +223,11 @@ def _fts_row(row: dict) -> tuple[str, str]:
     return tokenize(row["title"]), tokenize(row["body"])
 
 
+def _fts_key(row) -> tuple:
+    """分词结果由什么决定：内容、标题（没写标题的用文件名），以及是不是词表文档。"""
+    return row["content_sha"], row["title"], row["path"] == SYNONYM_DOC_PATH
+
+
 def _read(file: Path) -> tuple[str, str]:
     """读一篇：返回（正文文本，版本号），只读一次盘。
 
@@ -185,6 +239,26 @@ def _read(file: Path) -> tuple[str, str]:
     return text, content_version(raw)
 
 
+def _unread(conn: sqlite3.Connection) -> list[str]:
+    return json.loads(get_meta(conn, META_UNREAD) or "[]")
+
+
+def unread_is_back(conn: sqlite3.Connection, root: Path) -> bool:
+    """上次没读出来的文档里，有没有现在读得了、或者已经不在了的：有就该再来一轮。
+
+    和建索引用同一个 ``_read`` 真读一遍：只看打不打得开，会遇上打得开却读不出的，一轮轮白建。
+    """
+    for rel in _unread(conn):
+        try:
+            _read(root / rel)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            continue
+        return True
+    return False
+
+
 class Indexer:
     """索引编排者：唯一同时碰文件系统与数据库的类。"""
 
@@ -192,29 +266,23 @@ class Indexer:
         self.conn = conn
 
     @staticmethod
-    def iter_assets(root: Path, layout: Layout = FREE, _top: Path | None = None) -> Iterator[Path]:
-        """库内的非 md 文件（附件）。同样跳过 .git 等目录、规范里 ``ignore`` 的路径、符号链接 / 联接
-        （见 ``_escapes_via_symlink``）。"""
-        top = _top or Path(root)
-        for entry in sorted(Path(root).iterdir(), key=lambda p: p.name):
-            if layout.is_ignored(entry.relative_to(top).as_posix()):
-                continue
-            if _escapes_via_symlink(entry, top):
-                continue
-            if entry.is_dir():
-                if entry.name in SKIP_DIRS or entry.name.startswith("."):
-                    continue
-                yield from Indexer.iter_assets(entry, layout, top)
-            elif (
-                entry.suffix.lower() != ".md"
-                and not entry.name.startswith(".")
-                and not (top == Path(root) and entry.name == CONFIG_NAME)
-            ):
-                yield entry
+    def scan(root: Path, layout: Layout = FREE) -> Files:
+        """库里有哪些文件。只走一趟：几千个文件逐个核对符号链接，在 Windows 上要好几百毫秒。"""
+        top = Path(root)
+        found = Files([], {}, [])
+        for file in Indexer._walk(top, layout, top):
+            rel = file.relative_to(top).as_posix()
+            if whole_text(rel) != rel:
+                found.misnamed.append((whole_text(rel), _NOT_UTF8))
+            elif file.suffix.lower() == ".md":
+                found.markdown.append(rel)
+            elif not file.name.startswith(".") and rel != CONFIG_NAME:
+                found.assets[rel] = file.name
+        return found
 
     @staticmethod
-    def iter_markdown(root: Path, layout: Layout = FREE, _top: Path | None = None) -> Iterator[Path]:
-        """深度优先遍历 .md，跳过 .git 等目录、规范里 ``ignore`` 的路径与符号链接 / 联接；顺序稳定，
+    def _walk(root: Path, layout: Layout, top: Path) -> Iterator[Path]:
+        """深度优先遍历库内的文件，跳过 .git 等目录、规范里 ``ignore`` 的路径与符号链接 / 联接；顺序稳定，
         便于复现。
 
         符号链接与"解出来的落点跟字面路径对不上"的目录联接一律跳过（见
@@ -225,8 +293,7 @@ class Indexer:
         那篇原文——两种都不是知识库应有的内容。``_raw_doc`` 与 ``/asset/{key}`` 那两层的
         ``resolved_rel`` 检查是第二道防线（防索引落后于磁盘变化），这里才是第一道。
         """
-        top = _top or Path(root)
-        for entry in sorted(Path(root).iterdir(), key=lambda p: p.name):
+        for entry in sorted(root.iterdir(), key=lambda p: p.name):
             if layout.is_ignored(entry.relative_to(top).as_posix()):
                 continue
             if _escapes_via_symlink(entry, top):
@@ -234,47 +301,105 @@ class Indexer:
             if entry.is_dir():
                 if entry.name in SKIP_DIRS or entry.name.startswith("."):
                     continue
-                yield from Indexer.iter_markdown(entry, layout, top)
-            elif entry.suffix.lower() == ".md":
+                yield from Indexer._walk(entry, layout, top)
+            else:
                 yield entry
 
-    def full_rebuild(self, kb_root: Path, *, commit_sha: str | None = None) -> IndexStats:
-        """重建公共主树的全部索引；失败整体回滚。"""
+    def full_rebuild(
+        self, kb_root: Path, *, commit_sha: str | None = None, fresh: bool = False
+    ) -> IndexStats:
+        """把索引对齐到目录现在的样子；失败整体回滚，旧索引照常用。
+
+        每篇都重新读、重新解析，但只为变了的付钱：内容没变的沿用库里分好的词，链接、词频只算受影响的，
+        和库里一样的不写。监听一个普通目录时改一个字就走到这里，以前每次都把全库重新分一遍词。
+
+        ``fresh`` 什么都不沿用，全部重算：手动 ``canon index``（换了分词词典之后要这样），
+        以及索引是按旧规则建的（``is_current``）。
+        """
         root = Path(kb_root)
-        rows: list[dict] = []
-        layout_text, layout, layout_error = self._read_layout(root)
-        errors = [f"{CONFIG_NAME}：{layout_error}"] if layout_error else []
+        fresh = fresh or not is_current(self.conn)
+        config, layout, layout_error = self._read_layout(root)
+        files = self.scan(root, layout)
         times = _times_for(root)
-        for file in self.iter_markdown(root, layout):
-            rel = file.relative_to(root).as_posix()
-            text, version = _read(file)
+        old = self._stored()
+        # 库里现成的分词结果：按路径（这篇的索引行现在是什么），按内容（挪了位置的也认得出来）
+        by_path: dict[str, tuple[str, str]] = {}
+        by_content: dict[tuple, tuple[str, str]] = {}
+        for path, title, body in self.conn.execute(
+            "SELECT d.path, f.title, f.body FROM doc d JOIN doc_fts f ON f.rowid = d.id WHERE d.visibility = ?",
+            (PUBLIC,),
+        ):
+            by_path[path] = by_content[_fts_key(old[path])] = (title, body)
+        docs: list[_Doc] = []
+        present: set[str] = set()
+        skipped: list[tuple[str, str]] = []
+        unread: list[str] = []
+        for rel in files.markdown:
+            try:
+                row = self._load(root, rel, layout, times, commit_sha)
+            except _Skip as exc:
+                skipped.append((rel, str(exc)))
+                if isinstance(exc, _Unreadable):
+                    unread.append(rel)
+                if rel in old:  # 索引里有上一版就留着
+                    present.add(rel)
+                    if fresh:
+                        docs.append(self._recut(old[rel]["id"]))
+                continue
+            except FileNotFoundError:
+                continue  # 刚被删掉
+            present.add(rel)
+            was = old.get(rel)
+            fts = (None if fresh else by_content.get(_fts_key(row))) or _fts_row(row)
+            if was is not None and _fts_key(was) == _fts_key(row) and fts == by_path.get(rel):
+                fts = None
+                if not fresh and all(was[c] == row[c] for c in _COMPARED):
+                    continue  # 整篇没变
+            docs.append(_Doc(row, fts))
+        return self._land(
+            files,
+            old,
+            docs,
+            [path for path in old if path not in present],
+            skipped=skipped,
+            unread=unread,
+            fresh=fresh,
+            commit_sha=commit_sha,
+            config=(config, layout_error),
+        )
+
+    def _load(
+        self, root: Path, rel: str, layout: Layout, times: dict[str, tuple[str, str]], commit_sha: str | None
+    ) -> dict:
+        """读一篇、解析成 doc 表的一行。这一篇读不了、解析不了抛 ``_Skip``：只影响它自己，不停下整轮。"""
+        try:
+            text, version = _read(root / rel)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise _Unreadable(f"文件读不了（{type(exc).__name__}），这次没有更新进索引") from exc
+        try:
             row = parse_doc(rel, text, layout)
-            row["content_sha"] = version
-            row["visibility"] = PUBLIC
-            row["commit_sha"] = commit_sha
-            _fill_times(row, root, times)
-            rows.append(row)
-        # 分词在事务外面做完，事务里只剩落库（见 ``_fts_row``）；同义词表的解析也要切词，同理
-        fts = [_fts_row(row) for row in rows]
-        lexicon = next((row["body"] for row in rows if row["path"] == SYNONYM_DOC_PATH), None)
-        synonyms = prepare_synonyms(lexicon)
+        except Exception as exc:  # noqa: BLE001 —— 想不到的写法也只能影响这一篇
+            raise _Skip(f"解析不了（{type(exc).__name__}: {exc}），这次没有更新进索引") from exc
+        row["content_sha"] = version
+        row["visibility"] = PUBLIC
+        row["commit_sha"] = commit_sha
+        _fill_times(row, root, times)
+        return row
 
-        assets = [
-            (f.relative_to(root).as_posix(), f.name, PUBLIC) for f in self.iter_assets(root, layout)
-        ]
+    def _recut(self, doc_id: int) -> _Doc:
+        """库里这一篇原样留着，只重新分词。"""
+        found = self.conn.execute(f"SELECT {', '.join(_DOC_COLUMNS)} FROM doc WHERE id = ?", (doc_id,)).fetchone()
+        row = dict(found)
+        return _Doc(row, _fts_row(row))
 
-        with rebuild_transaction(self.conn):
-            # 规范要先落：后处理遍（服务归属）按它算
-            set_meta(self.conn, META_LAYOUT, layout_text)
-            set_meta(self.conn, META_LAYOUT_ERROR, layout_error)
-            self._replace_docs(rows, fts)
-            self._replace_assets(assets)
-            stats = IndexStats(docs=len(rows), errors=tuple(errors))
-            stats = self._post_passes(stats, synonyms=synonyms)
-            self._stamp()
-            if commit_sha is not None:
-                set_meta(self.conn, "commit_sha", commit_sha)
-        return stats
+    def _stored(self) -> dict[str, sqlite3.Row]:
+        """库里现有的文档：路径 → 除正文以外的各列。"""
+        rows = self.conn.execute(
+            f"SELECT id, {', '.join(_COMPARED)} FROM doc WHERE visibility = ?", (PUBLIC,)
+        )
+        return {r["path"]: r for r in rows}
 
     def _read_layout(self, root: Path) -> tuple[str, Layout, str]:
         """这一轮用的规范：（原文, 解析结果, 错误）。``canon.toml`` 写坏了就沿用索引里上一版能用的，
@@ -300,31 +425,128 @@ class Indexer:
         gen = int(get_meta(self.conn, "index_gen", "0") or 0)
         set_meta(self.conn, "index_gen", str(gen + 1))
 
-    def _post_passes(
-        self, stats: IndexStats, *, synonyms: Parsed, term_dirs: set[str] | None = None
+    def _land(
+        self,
+        files: Files,
+        old: dict[str, sqlite3.Row],
+        docs: list[_Doc],
+        gone: list[str],
+        *,
+        skipped: list[tuple[str, str]],
+        unread: list[str],
+        fresh: bool = False,
+        commit_sha: str | None = None,
+        config: tuple[str, str] | None = None,
     ) -> IndexStats:
-        """链接遍、服务遍与同义词遍。
+        """全量与增量共用的后半段：``docs`` 写进去，``gone`` 拿掉，其余文档原样不动。
 
-        全文索引不在这里：它跟着 doc 行一起落（``_replace_docs`` / ``incremental``），
-        分词早在事务外面做完了。``term_dirs`` 给了就只重算这几个目录的词频（增量用）。
-        同义词表全量、增量每轮都整张重写；``synonyms`` 是事务外面解析好的（``prepare_synonyms``），
-        这里只落库。
+        占着写锁的时候别的连接一写库就要等，等满 5 秒就是 ``database is locked``（登录、MCP 调用都会失败），
+        所以纯 CPU 的活——切词、提链接、数词频——都在事务外面做完，事务里只剩落库。
         """
-        assign_basenames(self.conn, PUBLIC)
-        total, broken = rebuild_links(self.conn, PUBLIC)
-        rebuild_tags(self.conn, PUBLIC)
-        rebuild_terms(self.conn, PUBLIC, dirs=term_dirs)
-        rebuild_structure(self.conn, PUBLIC)
-        store_synonyms(self.conn, synonyms)
-        self._blank_lexicon_body()
-        n_services, n_edges = rebuild_services(self.conn)
-        return replace(
-            stats,
-            links=total,
-            broken_links=broken,
+        conn = self.conn
+        stored_assets = {r["path"] for r in conn.execute("SELECT path FROM asset WHERE visibility = ?", (PUBLIC,))}
+
+        # 链接：文档、附件有增减，别处的断链可能变通、通链可能变断，要全部重算；只是改了正文就只看这几篇
+        bodies = {d.row["path"]: d.row["body"] for d in docs if fresh or d.fts is not None}
+        if gone or any(d.row["path"] not in old for d in docs) or files.assets.keys() != stored_assets:
+            rest = conn.execute("SELECT path, body FROM doc WHERE visibility = ?", (PUBLIC,))
+            left = {r["path"]: r["body"] for r in rest}
+            for path in gone:
+                del left[path]
+            bodies = left | {d.row["path"]: d.row["body"] for d in docs}
+        links = {path: extract_links(path, body) for path, body in bodies.items()}
+
+        # 词频：一个目录的词频只取决于它自己的文档，只算有变动的目录
+        dirs = None if fresh else {
+            *(old[path]["dir"] for path in gone),
+            *(
+                d.row["dir"]
+                for d in docs
+                if d.fts is not None or old[d.row["path"]]["zone"] != d.row["zone"]
+            ),
+        }
+        terms = count_terms(self._tokens_after(dirs, docs, gone))
+        synonyms = prepare_synonyms(self._lexicon_after(docs, gone))
+
+        with rebuild_transaction(conn):
+            if config is not None:
+                # 规范要先落：后面服务归属按它算
+                set_meta(conn, META_LAYOUT, config[0])
+                set_meta(conn, META_LAYOUT_ERROR, config[1])
+            for path in gone:
+                conn.execute("DELETE FROM doc_fts WHERE rowid = ?", (old[path]["id"],))
+                conn.execute("DELETE FROM doc WHERE id = ?", (old[path]["id"],))
+            for doc in docs:
+                self._store_doc(doc)
+            # 平时一行也没有；库被别的版本动过、留下没主的行时，在这里清掉
+            conn.execute("DELETE FROM doc_fts WHERE rowid NOT IN (SELECT id FROM doc)")
+            conn.executemany(
+                "DELETE FROM asset WHERE path = ? AND visibility = ?",
+                [(path, PUBLIC) for path in stored_assets - files.assets.keys()],
+            )
+            conn.executemany(
+                "INSERT INTO asset (path, basename, visibility) VALUES (?,?,?)",
+                [(path, name, PUBLIC) for path, name in files.assets.items() if path not in stored_assets],
+            )
+            assign_basenames(conn, PUBLIC)
+            n_links, n_broken = store_links(conn, PUBLIC, links)
+            rebuild_tags(conn, PUBLIC)
+            store_terms(conn, PUBLIC, terms, dirs=dirs)
+            rebuild_structure(conn, PUBLIC)
+            store_synonyms(conn, synonyms)
+            self._blank_lexicon_body()
+            n_services, n_edges = rebuild_services(conn)
+            skipped = [*files.misnamed, *skipped]
+            set_meta(conn, META_SKIPPED, json.dumps(skipped, ensure_ascii=False))
+            set_meta(conn, META_UNREAD, json.dumps(unread, ensure_ascii=False))
+            set_meta(conn, META_INDEX_REV, INDEX_REV)
+            self._stamp()
+            if commit_sha is not None:
+                set_meta(conn, "commit_sha", commit_sha)
+            else:  # 普通目录没有 commit。留着上一个知识库的，换回去时会以为索引已经是最新的
+                conn.execute("DELETE FROM meta WHERE key = 'commit_sha'")
+            n_docs = conn.execute("SELECT count(*) FROM doc WHERE visibility = ?", (PUBLIC,)).fetchone()[0]
+        errors = [f"{CONFIG_NAME}：{config[1]}"] if config is not None and config[1] else []
+        return IndexStats(
+            docs=n_docs,
+            links=n_links,
+            broken_links=n_broken,
             services=n_services,
             service_edges=n_edges,
+            errors=(*errors, *(f"{path}：{reason}" for path, reason in skipped)),
         )
+
+    def _store_doc(self, doc: _Doc) -> None:
+        self.conn.execute(_UPSERT, doc.row)
+        if doc.fts is None:
+            return
+        # upsert 不换 id：改的还是原来那一行，新增的拿到新 id
+        doc_id = self.conn.execute(
+            "SELECT id FROM doc WHERE path = ? AND visibility = ?", (doc.row["path"], PUBLIC)
+        ).fetchone()["id"]
+        self.conn.execute("DELETE FROM doc_fts WHERE rowid = ?", (doc_id,))
+        self.conn.execute("INSERT INTO doc_fts (rowid, title, body) VALUES (?, ?, ?)", (doc_id, *doc.fts))
+
+    def _tokens_after(
+        self, dirs: Collection[str] | None, docs: list[_Doc], gone: list[str]
+    ) -> list[tuple[str, str, str]]:
+        """这一轮落库之后，``dirs`` 里（None = 全库）每篇的（目录, 分区, 分好词的正文），按路径排好。"""
+        found = {
+            r["path"]: (r["dir"], r["zone"], r["body"])
+            for r in self.conn.execute(
+                "SELECT d.path, d.dir, d.zone, f.body FROM doc d JOIN doc_fts f ON f.rowid = d.id "
+                "WHERE d.visibility = ?1 AND (?2 IS NULL OR d.dir IN (SELECT value FROM json_each(?2)))",
+                (PUBLIC, None if dirs is None else json.dumps(sorted(dirs))),
+            )
+        }
+        for path in gone:
+            found.pop(path, None)
+        for doc in docs:
+            path, directory = doc.row["path"], doc.row["dir"]
+            if dirs is None or directory in dirs:
+                body = found[path][2] if doc.fts is None else doc.fts[1]
+                found[path] = (directory, doc.row["zone"], body)
+        return [found[path] for path in sorted(found)]
 
     def _blank_lexicon_body(self) -> None:
         """保证词表文档在全文索引里的正文是空的（自愈）。
@@ -340,51 +562,10 @@ class Indexer:
                 "UPDATE doc_fts SET body = '' WHERE rowid = ? AND body <> ''", (row["id"],)
             )
 
-    def _replace_assets(self, rows: list[tuple[str, str, str]]) -> None:
-        self.conn.execute("DELETE FROM asset WHERE visibility = ?", (PUBLIC,))
-        self.conn.executemany(
-            "INSERT INTO asset (path, basename, visibility) VALUES (?,?,?)", rows
-        )
-
-    def _replace_docs(self, rows: list[dict], fts: list[tuple[str, str]]) -> None:
-        """整批换掉公共文档与它们的全文索引。``fts`` 与 ``rows`` 一一对应（见 ``_fts_row``）。"""
-        # doc 的 id 这一轮全部重排，全文索引跟着整批换：公共文档名下的旧行、没有主的孤儿行
-        # 一条不留（文档变少时旧 rowid 没人接手，以前就这么攒出过孤儿）。
-        self.conn.execute(
-            "DELETE FROM doc_fts WHERE rowid NOT IN (SELECT id FROM doc WHERE visibility <> ?)",
-            (PUBLIC,),
-        )
-        self.conn.execute("DELETE FROM doc WHERE visibility = ?", (PUBLIC,))
-        self.conn.executemany(
-            f"INSERT INTO doc ({', '.join(_DOC_COLUMNS)}) "
-            f"VALUES ({', '.join(':' + c for c in _DOC_COLUMNS)})",
-            rows,
-        )
-        ids = {
-            r["path"]: r["id"]
-            for r in self.conn.execute(
-                "SELECT id, path FROM doc WHERE visibility = ?", (PUBLIC,)
-            )
-        }
-        self.conn.executemany(
-            "INSERT INTO doc_fts (rowid, title, body) VALUES (?, ?, ?)",
-            [
-                (ids[row["path"]], title, body)
-                for row, (title, body) in zip(rows, fts, strict=True)
-            ],
-        )
-
     def incremental(self, kb_root: Path, old_sha: str, new_sha: str) -> IndexStats:
-        """只重解 diff 命中的文档；链接与服务边整体重算。
+        """只重解 git diff 命中的、加上之前没读出来的文档，其余的一个字都不读。
 
-        一篇新文档可能让别处的断链变成通链，所以链接不能只算局部。
-        全库 2000 余条链接，全量重算是毫秒级的事。
-
-        全文索引与词频**只动变更的文档 / 目录**：分词先在事务外面做完，事务里按 doc id
-        换掉这几篇的 ``doc_fts`` 行、重算它们所在目录的词频。以前是整库重新分词，而且占着
-        写锁——上千篇的库改一篇也要十几秒，这期间别的请求一写库就报 database is locked。
-
-        ``changed_markdown`` 直接从 git diff 拿路径，不经过 ``iter_markdown``——符号链接 /
+        ``changed_markdown`` 直接从 git diff 拿路径，不经过 ``scan``——符号链接 /
         联接那道闸门在这条路径上不生效，必须单独核一次 ``resolved_rel``：磁盘上的真实
         落点跟 git 报的路径对不上（这个相对路径被符号链接或联接带到了库外或库内别处），
         一律当成删除处理，绝不读它。这也堵住了「上一次索引时它还是普通文件，这次提交
@@ -392,88 +573,46 @@ class Indexer:
         。
         """
         root = Path(kb_root)
-        if self.layout_changed(root):
-            # 分区、文档类型、忽略哪些路径都可能变了，没变的文档也得重算
+        if self.layout_changed(root) or not is_current(self.conn):
+            # 分区、文档类型、忽略哪些路径，或者解析与分词的规则变了：没变的文档也得重算
             return self.full_rebuild(root, commit_sha=new_sha)
         layout = layout_of(self.conn)
-        changes = changed_markdown(root, old_sha, new_sha)
+        changes = dict.fromkeys(_unread(self.conn), "M") | dict(changed_markdown(root, old_sha, new_sha))
         times = _times_for(root)
-        # 读盘、解析、分词都在事务外面做完。每项是（git 报的路径, doc 行, 全文索引行）；
-        # 后两个是 None = 这个路径要从索引里拿掉。
-        prepared: list[tuple[str, dict | None, tuple[str, str] | None]] = []
-        for rel, status in changes:
-            file = root / rel
-            resolved = resolved_rel(root, rel)
-            if status == "D" or resolved != rel or not file.exists() or layout.is_ignored(rel):
-                prepared.append((rel, None, None))
-                continue
-            text, version = _read(file)
-            row = parse_doc(rel, text, layout)
-            row["content_sha"] = version
-            row["visibility"] = PUBLIC
-            row["commit_sha"] = new_sha
-            _fill_times(row, root, times)
-            prepared.append((rel, row, _fts_row(row)))
-        synonyms = prepare_synonyms(self._lexicon_after(prepared))
-        assets = [
-            (f.relative_to(root).as_posix(), f.name, PUBLIC) for f in self.iter_assets(root, layout)
+        old = self._stored()
+        docs: list[_Doc] = []
+        gone: list[str] = []
+        unread: list[str] = []
+        skipped = [
+            (path, reason)
+            for path, reason in json.loads(get_meta(self.conn, META_SKIPPED) or "[]")
+            if reason != _NOT_UTF8 and path not in changes
         ]
-
-        update_cols = [c for c in _DOC_COLUMNS if c not in ("path", "visibility")]
-        upsert = (
-            f"INSERT INTO doc ({', '.join(_DOC_COLUMNS)}) "
-            f"VALUES ({', '.join(':' + c for c in _DOC_COLUMNS)}) "
-            f"ON CONFLICT(path, visibility) DO UPDATE SET "
-            + ", ".join(f"{c} = excluded.{c}" for c in update_cols)
+        for rel, status in changes.items():
+            try:
+                if status == "D" or resolved_rel(root, rel) != rel or layout.is_ignored(rel):
+                    raise FileNotFoundError(rel)
+                row = self._load(root, rel, layout, times, new_sha)
+            except FileNotFoundError:
+                if rel in old:
+                    gone.append(rel)
+            except _Skip as exc:
+                skipped.append((rel, str(exc)))
+                if isinstance(exc, _Unreadable):
+                    unread.append(rel)
+            else:
+                docs.append(_Doc(row, _fts_row(row)))
+        return self._land(
+            self.scan(root, layout), old, docs, gone, skipped=skipped, unread=unread, commit_sha=new_sha
         )
-        by_path = "SELECT id, dir FROM doc WHERE path = ? AND visibility = ?"
-        # 词频要重算的目录：变更文档原来在的、现在在的都算
-        touched_dirs: set[str] = set()
-        with rebuild_transaction(self.conn):
-            for rel, row, fts in prepared:
-                before = self.conn.execute(by_path, (rel, PUBLIC)).fetchone()
-                if before is not None:
-                    touched_dirs.add(before["dir"])
-                    self.conn.execute("DELETE FROM doc_fts WHERE rowid = ?", (before["id"],))
-                if row is None or fts is None:
-                    self.conn.execute(
-                        "DELETE FROM doc WHERE path = ? AND visibility = ?", (rel, PUBLIC)
-                    )
-                    continue
-                self.conn.execute(upsert, row)
-                # upsert 不换 id：改的还是原来那一行，新增的拿到新 id
-                after = self.conn.execute(by_path, (row["path"], PUBLIC)).fetchone()
-                self.conn.execute(
-                    "INSERT INTO doc_fts (rowid, title, body) VALUES (?, ?, ?)",
-                    (after["id"], *fts),
-                )
-                touched_dirs.add(row["dir"])
-            self._replace_assets(assets)
-            n_docs = self.conn.execute(
-                "SELECT count(*) FROM doc WHERE visibility = ?", (PUBLIC,)
-            ).fetchone()[0]
-            stats = self._post_passes(
-                IndexStats(docs=n_docs), synonyms=synonyms, term_dirs=touched_dirs
-            )
-            self._stamp()
-            set_meta(self.conn, "commit_sha", new_sha)
-        return stats
 
-    def _lexicon_after(
-        self, prepared: list[tuple[str, dict | None, tuple[str, str] | None]]
-    ) -> str | None:
-        """增量这一轮落库之后，词表文档的正文（没有这篇就是 None）。**在事务外面调**。
-
-        这一轮的变更里有它，就用变更后的正文（被删、被挪走是 None）；没有它，就是库里现在那份。
-        """
-        hit = False
-        body: str | None = None
-        for rel, row, _ in prepared:
-            path = rel if row is None else row["path"]
-            if path == SYNONYM_DOC_PATH:
-                hit, body = True, (None if row is None else row["body"])
-        if hit:
-            return body
+    def _lexicon_after(self, docs: list[_Doc], gone: list[str]) -> str | None:
+        """这一轮落库之后，词表文档的正文（没有这篇就是 None）。**在事务外面调**。"""
+        for doc in docs:
+            if doc.row["path"] == SYNONYM_DOC_PATH:
+                return doc.row["body"]
+        if SYNONYM_DOC_PATH in gone:
+            return None
         found = self.conn.execute(
             "SELECT body FROM doc WHERE path = ? AND visibility = ?", (SYNONYM_DOC_PATH, PUBLIC)
         ).fetchone()

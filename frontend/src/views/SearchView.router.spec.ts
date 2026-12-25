@@ -31,7 +31,7 @@ async function open(query: Record<string, string>) {
   })
   await router.push({ name: 'search', query })
   await router.isReady()
-  wrapper = mount(SearchView, { global: { plugins: [router] } })
+  wrapper = mount(SearchView, { global: { plugins: [router] }, attachTo: document.body })
   await flushPromises()
   return wrapper
 }
@@ -80,5 +80,65 @@ describe('页面里的链接改了地址：按新地址重搜', () => {
     await clickLink(w, '恢复同义词扩展')
     expect(lastParams()).not.toHaveProperty('exact')
     expect(w.text()).toContain('已按同义词扩展：')
+  })
+})
+
+describe('续页', () => {
+  const page = (prefix: string, from: number, to: number, total: number) => ({
+    query: '',
+    count: to - from + 1,
+    total,
+    match: 'all',
+    dropped: [],
+    results: Array.from({ length: to - from + 1 }, (_, i) => ({
+      basename: `${prefix}${from + i}`,
+      title: `${prefix}${from + i}`,
+      zone: 'z',
+      provenance: { path: 'a.md', stale: false },
+      snippet: '',
+    })),
+  })
+  const names = (w: VueWrapper) => w.findAll('.hit-title').map((t) => t.text())
+
+  it('加完之后焦点落在新加的第一条上，键盘接着往下走；人已经去搜索框打字了就不抢', async () => {
+    search.mockResolvedValueOnce(page('甲', 1, 50, 150))
+    const w = await open({ q: '甲' })
+    const button = w.get<HTMLButtonElement>('.morerow button')
+    button.element.focus()
+    search.mockResolvedValueOnce(page('甲', 51, 100, 150))
+    await button.trigger('click')
+    await flushPromises()
+    expect(document.activeElement?.textContent).toBe('甲51')
+
+    const box = w.get<HTMLInputElement>('input[type="search"]').element
+    search.mockResolvedValueOnce(page('甲', 101, 150, 150))
+    await button.trigger('click')
+    box.focus()
+    await flushPromises()
+    expect(names(w)).toHaveLength(150)
+    expect(document.activeElement).toBe(box)
+  })
+
+  it('换了检索，上一次的续页晚到：不掺进新结果，新结果自己的续页从头数', async () => {
+    let late!: (value: unknown) => void
+    search.mockResolvedValueOnce(page('旧', 1, 50, 90))
+    const w = await open({ q: '旧词' })
+    search.mockReturnValueOnce(new Promise((resolve) => (late = resolve)))
+    await w.get('.morerow button').trigger('click')
+
+    search.mockResolvedValueOnce(page('新', 1, 50, 70))
+    await router.push({ name: 'search', query: { q: '新词' } })
+    await flushPromises()
+    late(page('旧', 51, 90, 90))
+    await flushPromises()
+    expect(names(w)).toHaveLength(50)
+    expect(names(w).every((n) => n.startsWith('新'))).toBe(true)
+    expect(w.get('.resultcount').text()).toBe('70 条结果')
+
+    search.mockResolvedValueOnce(page('新', 51, 70, 70))
+    await w.get('.morerow button').trigger('click')
+    await flushPromises()
+    expect(lastParams()).toMatchObject({ q: '新词', offset: 50 })
+    expect(names(w)).toHaveLength(70)
   })
 })

@@ -165,6 +165,25 @@ def test_api_token_still_resolves_when_last_used_cannot_be_written(account):
     assert list_api_tokens(conn, "henry")[0]["last_used"] is None
 
 
+def test_recording_last_used_does_not_wait_out_the_default_lock_timeout(account):
+    """「库正忙就不记」要很快放弃：等满默认的 5 秒再放弃，每个请求都被拖 5 秒。"""
+    conn, db = account
+    token = issue_api_token(conn, "henry", "mcp", now=NOW)
+
+    reader = connect(db)
+    try:
+        before = reader.execute("PRAGMA busy_timeout").fetchone()[0]
+        with _WriteLock(db):
+            start = time.perf_counter()
+            principal = resolve_api_token(reader, token, now=NOW)
+            elapsed = time.perf_counter() - start
+        assert principal is not None
+        assert elapsed < 1, f"为了记一笔 last_used 等了 {elapsed:.1f} 秒"
+        assert reader.execute("PRAGMA busy_timeout").fetchone()[0] == before, "这条连接后面的写还要照常等"
+    finally:
+        reader.close()
+
+
 # ── 整条请求链路 ───────────────────────────────────────────────────
 
 
@@ -209,6 +228,33 @@ def test_a_token_request_is_served_while_the_index_is_being_rebuilt(live_app, ma
 
     assert response.status_code == 200
     assert elapsed < 2, f"token 请求等了 {elapsed:.1f} 秒写锁"
+
+
+def test_an_mcp_read_is_served_while_the_index_is_being_rebuilt(live_app, make_account):
+    """这枚 token 还没记过 last_used，审计也写不进去：两笔都不许让人干等到超时，更不许让调用失败。"""
+    make_account("amy", ["admin"])
+    c = connect(live_app.db)
+    token = issue_api_token(c, "amy", "mcp")
+    c.close()
+    client = live_app()
+
+    with _WriteLock(live_app.db):
+        start = time.perf_counter()
+        response = client.post(
+            "/mcp/",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "get_index", "arguments": {}},
+            },
+        )
+        elapsed = time.perf_counter() - start
+
+    result = response.json()["result"]
+    assert not result.get("isError"), result
+    assert elapsed < 4, f"MCP 读工具等了 {elapsed:.1f} 秒写锁"
 
 
 @pytest.mark.parametrize(

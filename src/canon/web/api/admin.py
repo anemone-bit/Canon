@@ -178,6 +178,8 @@ def create(conn: ConnDep, viewer: AdminWriteDep, body: NewUser) -> dict[str, Any
             display_name=body.display_name,
             created_by=viewer.user_id,
         )
+    except UnknownRole as exc:
+        raise HTTPException(status_code=422, detail=f"没有这个角色：{exc}") from exc
     except (UserExists, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     audit.record(

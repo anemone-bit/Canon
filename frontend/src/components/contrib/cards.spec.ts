@@ -132,11 +132,11 @@ describe('ProposalCard：一份删除 / 移动提案', () => {
     expect(w.get('.diffview .dhead .path').text()).toBe('program/apis/crm/crm-Old.md → program/apis/crm/crm-New.md')
   })
 
-  it('没落成盘、审核意见：原话显示（沿用原审核台的两句）', () => {
+  it('还没完成、审核意见：原话显示', () => {
     const w = mount(ProposalCard, {
       props: { p: proposal({ status: 'approved_pending_push', publish_error: '推不上去', review_note: '可以', reviewed_by: 'henry' }) },
     })
-    expect(w.get('.notice-warn').text()).toBe('已通过，但没落成盘：推不上去')
+    expect(w.get('.notice-warn').text()).toBe('已通过，但还没完成：推不上去')
     expect(w.get('.review').text()).toBe('审核意见：可以（henry）')
   })
 })

@@ -256,3 +256,38 @@ def test_tag_filter_nonempty_dirs_still_filters(indexed_mini):
     # 换成包含目标目录的 dirs：同一个 tag 这次必须拿得到结果。
     hits = Fts5SearchBackend(conn).search(None, tag="team/crm", dirs=("llm/services",)).hits
     assert [h.basename for h in hits] == ["crm"]
+
+
+# ── 总数：一页只给 limit 条，得说得出一共命中多少 ──────────
+
+
+def test_total_counts_every_match_not_just_this_page(indexed_mini):
+    conn, _ = indexed_mini
+    be = Fts5SearchBackend(conn)
+    everything = be.search("crm", limit=200)
+    assert everything.total == len(everything.hits) > 2
+    page = be.search("crm", limit=2)
+    assert len(page.hits) == 2 and page.total == everything.total
+    beyond = be.search("crm", limit=2, offset=100)
+    assert beyond.hits == [] and beyond.total == everything.total
+
+
+def test_total_follows_the_relaxed_query_and_the_filters(indexed_mini):
+    """降级之后数的是降级后的命中；筛选条件与可见目录同样收窄总数。"""
+    conn, _ = indexed_mini
+    be = Fts5SearchBackend(conn)
+    relaxed = be.search("库表结构 qqqzzz", limit=1)
+    assert relaxed.match == "subset"
+    assert relaxed.total == be.search("库表结构", limit=1).total == 2
+    one_dir = {conn.execute("SELECT dir FROM doc WHERE basename = 'crm-库表结构'").fetchone()[0]}
+    assert be.search("库表结构", limit=1, dirs=tuple(one_dir)).total == 1
+    assert be.search("库表结构", dirs=()).total == 0
+
+
+def test_total_when_browsing_by_tag(indexed_mini):
+    conn, _ = indexed_mini
+    conn.execute("INSERT INTO doc_tag(doc, tag) SELECT id, '客服' FROM doc WHERE basename LIKE 'crm-%'")
+    n = conn.execute("SELECT count(*) FROM doc_tag WHERE tag = '客服'").fetchone()[0]
+    assert n > 1
+    page = Fts5SearchBackend(conn).search(tag="客服", limit=1)
+    assert len(page.hits) == 1 and page.total == n

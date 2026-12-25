@@ -105,6 +105,9 @@ class SearchOutcome:
     一个也标不出来。纯增量字段——只按标签浏览、可见集合为空时是空元组，其他调用方
     （MCP 工具、站内 agent、CLI）不必理它。
 
+    ``total`` 是按最终口径（降级、同义词、筛选都算进去）一共命中多少篇，与 ``limit`` / ``offset`` 无关：
+    ``hits`` 只是其中一页，拿它的长度当「共几条」会把一千篇说成五十篇。
+
     认出同义词时：``expanded`` 是这次带上了同义词的词，
     ``synonym_count`` 是同义词命中的总篇数（与 ``limit`` / ``offset`` 无关）。没认出、``exact``、
     词表为空时都是空的。
@@ -116,6 +119,7 @@ class SearchOutcome:
     terms: tuple[str, ...] = ()
     expanded: tuple[Expansion, ...] = ()
     synonym_count: int = 0
+    total: int = 0
 
     def __bool__(self) -> bool:
         return bool(self.hits)
@@ -278,17 +282,20 @@ def make_context_snippet(
 
     定位：按标题切节，取「命中的不同检索词最多」的那节，平分取先出现的。
     定位**不剥代码**——doc_fts 索引的是含代码的正文，词可能只在代码块里。
-    短节按阅读顺序先并下一节、再并上一节，并到 ``min_len`` 为止；超长节在
-    节内以命中词开窗，封顶 ``cap``。面包屑 = 祖先标题 > 本节标题。
+    短节按阅读顺序往下并，再从上一节补，并到 ``min_len`` 为止；超长节在
+    节内以命中词开窗，封顶 ``cap``。面包屑 = 祖先标题 > 本节标题，后面紧跟本节的字；从前面几节补来的
+    放在最后、各带自己的标题，不然读起来像是本节写的。
 
-    ``terms`` 按字面找（区分大小写）。``loose`` 是词表带出来的串，换一种找法（见 ``_loose_finder``），与 ``terms`` 一起计分；开窗先找 ``terms``、
-    再找 ``loose``。``loose`` 为空时与加它之前逐字节相同。loose 串先整篇扫一遍、定下各节要找
-    哪些（``_loose_candidates``），不逐节逐串跑正则。
+    ``terms`` 先按打的写法找；正文里没有这种写法（搜 mysql，写的是 MySQL——全文索引不分大小写，照样命中）
+    就和 ``loose`` 一样找。``loose`` 是词表带出来的串，换一种找法（见 ``_loose_finder``），与 ``terms`` 一起计分；
+    开窗先找 ``terms``、再找 ``loose``。loose 串先整篇扫一遍、定下各节要找哪些（``_loose_candidates``），
+    不逐节逐串跑正则。
 
     找不到任何词 / 没有词：退回 ``make_snippet`` 的旧行为（开头），保持兼容。
     """
-    tokens = [t for t in terms if t]
-    needles = [s for s in loose if s]
+    typed = [t for t in terms if t]
+    tokens = [t for t in typed if t in body]
+    needles = [*(t for t in typed if t not in body), *(s for s in loose if s)]
     if not tokens and not needles:
         return make_snippet(body, tokens)
     sections = split_sections(body)
@@ -310,6 +317,7 @@ def make_context_snippet(
 
     chosen = sections[best_idx]
     pieces = [_section_body(chosen.text, chosen.level > 0)]
+    earlier: list[str] = []
     total = len(pieces[0])
     i_next, i_prev = best_idx + 1, best_idx - 1
     while total < min_len and (i_next < len(sections) or i_prev >= 0):
@@ -320,10 +328,12 @@ def make_context_snippet(
             i_next += 1
         if total < min_len and i_prev >= 0:
             prv = sections[i_prev]
-            pieces.insert(0, _section_body(prv.text, prv.level > 0))
-            total += len(pieces[0])
+            text = _section_body(prv.text, prv.level > 0)
+            if text and prv.heading:  # 首个标题之前的文字没有标题可写，不补
+                earlier.append(f"… {prv.heading}:{text}")
+                total += len(text)
             i_prev -= 1
-    merged = " ".join(p for p in pieces if p)
+    merged = " ".join(p for p in [*pieces, *earlier] if p)
 
     if len(merged) > cap:
         pos = -1
@@ -439,7 +449,8 @@ class Fts5SearchBackend:
         if not tokens:
             # 只按标签浏览：没有 MATCH 就没有相关度，按最近更新排更有用
             rows = self._select(None, where, wparams, limit, offset, by_recency=True)
-            return SearchOutcome(self._hits(rows, tokens))
+            total = self._total(None, where, wparams, rows, limit, offset)
+            return SearchOutcome(self._hits(rows, tokens), total=total)
 
         # 认同义词：exact 不读词表；一个词组单元都没认出
         # （含词表为空）就照下面原来的走
@@ -464,12 +475,14 @@ class Fts5SearchBackend:
             # offset=0 探一条，不受本页 offset 影响。
             if not rows and not self._select(_match_expr(usable), where, wparams, 1, 0):
                 rows, match, dropped = self._relax(usable, where, wparams, limit, offset)
+            kept = [t for t in usable if t not in dropped]
+            final = _or_expr(usable) if match == "any" else _match_expr(kept)
+            total = self._total(final, where, wparams, rows, limit, offset)
         except sqlite3.OperationalError:
             # 用户输入被 FTS5 当成语法时不该 500，返回空结果
             return SearchOutcome([])
         # 高亮只认真正参与了匹配的词：降级删掉的词不在命中口径里。
-        terms = tuple(t for t in usable if t not in dropped)
-        return SearchOutcome(self._hits(rows, usable), match, dropped, terms)
+        return SearchOutcome(self._hits(rows, usable), match, dropped, tuple(kept), total=total)
 
     def _search_units(
         self,
@@ -493,17 +506,17 @@ class Fts5SearchBackend:
             synonym_count = 0
             if match == "any":
                 # 走到这一步说明每个单元都打空，结果必然为空：不分两段、不标同义词命中
-                rows = self._select(
-                    " OR ".join(unit_exprs(u)[1] for u in units), where, wparams, limit, offset
-                )
+                final = " OR ".join(unit_exprs(u)[1] for u in units)
+                rows = self._select(final, where, wparams, limit, offset)
                 via = [False] * len(rows)
-            elif e0 == e1:  # 留下的词组单元都没有词可带
+            elif (final := e1) == e0:  # 留下的词组单元都没有词可带
                 rows = self._select(e0, where, wparams, limit, offset)
                 via = [False] * len(rows)
             else:
                 rows = self._select_ranked(e0, e1, where, wparams, limit, offset)
                 via = [bool(r["via"]) for r in rows]
                 synonym_count = self._match_count(e1, where + _NOT_ORIGINAL, [*wparams, e0])
+            total = self._total(final, where, wparams, rows, limit, offset)
         except sqlite3.OperationalError:
             # 与旧路径一致：FTS5 认不了的输入不该 500，返回空结果
             return SearchOutcome([])
@@ -518,7 +531,7 @@ class Fts5SearchBackend:
             Expansion(u.typed.text, tuple(t.text for t in u.others)) for u in phrases if u.others
         )
         hits = self._unit_hits(rows, strict, loose, via)
-        return SearchOutcome(hits, match, dropped, terms, expanded, synonym_count)
+        return SearchOutcome(hits, match, dropped, terms, expanded, synonym_count, total)
 
     def _narrow_units(
         self, units: list[Unit], where: str, wparams: list[Any]
@@ -589,6 +602,22 @@ class Fts5SearchBackend:
             [match_expr, *wparams],
         ).fetchone()
         return int(row[0])
+
+    def _total(
+        self,
+        match_expr: str | None,
+        where: str,
+        wparams: list[Any],
+        rows: list[sqlite3.Row],
+        limit: int,
+        offset: int,
+    ) -> int:
+        """一共命中多少篇。这一页没装满（且没翻过头）时数得出来，不必再查一次。"""
+        if len(rows) < limit and (rows or offset == 0):
+            return offset + len(rows)
+        if match_expr is None:
+            return int(self.conn.execute(f"SELECT count(*) FROM doc d WHERE {where}", wparams).fetchone()[0])
+        return self._match_count(match_expr, where, wparams)
 
     def _unit_hits(
         self,

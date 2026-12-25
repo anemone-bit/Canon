@@ -44,6 +44,16 @@ def test_search_results_carry_full_provenance(app_client):
         assert hit["provenance"]["layer"] == "kb"
 
 
+def test_search_says_how_many_matched_beyond_this_page(app_client):
+    get = lambda **kw: app_client.get("/api/search", params={"q": "crm", **kw}).json()
+    everything = get(limit=200)
+    assert everything["total"] == everything["count"] > 2
+    first, second = get(limit=2), get(limit=2, offset=2)
+    assert first["count"] == 2 and first["total"] == second["total"] == everything["total"]
+    names = [h["provenance"]["path"] for h in first["results"] + second["results"]]
+    assert names == [h["provenance"]["path"] for h in everything["results"]][: len(names)]
+
+
 def test_search_requires_a_query(app_client):
     assert app_client.get("/api/search", params={"q": ""}).status_code == 422
 
@@ -165,6 +175,17 @@ def test_health_reports(app_client):
 
     assert set(app_client.get("/api/health/broken").json()) == {"broken"}
     assert app_client.get("/api/health/nope").status_code == 404
+
+
+def test_health_marks_files_that_have_no_page(app_client):
+    from canon.core.db import META_SKIPPED, connect, set_meta
+
+    conn = connect(app_client.app_settings.db_path)
+    set_meta(conn, META_SKIPPED, '[["program/坏.md", "解析出错"]]')
+    conn.close()
+    rows = app_client.get("/api/health/frontmatter").json()["frontmatter"]
+    assert {"path": "program/坏.md", "zone": "program", "reason": "解析出错", "indexed": False} in rows
+    assert [r["indexed"] for r in rows if r["path"] != "program/坏.md"] == [True]
 
 
 def test_health_is_clipped_by_role(client_factory):

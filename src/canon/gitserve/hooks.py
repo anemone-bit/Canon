@@ -21,7 +21,7 @@ from typing import Any
 
 from canon.core import audit
 from canon.core.layout import CONFIG_NAME, FREE, Layout, LayoutError, parse_layout
-from canon.gitserve.bootstrap import BootstrapError, ensure_live_copy
+from canon.gitserve.bootstrap import BootstrapError, ensure_live_copy, is_external
 from canon.indexing.gitsync import GitError, git_run
 from canon.writeback import maint
 from canon.writeback.gates import NOT_OVERRIDABLE
@@ -157,6 +157,8 @@ def pre_receive(
         return HookResult(1, refused)
     if own_push(settings.kb_root, updates):
         return HookResult(0)
+    if is_external(settings):  # 收下也没处可去；索引里是另一个目录的内容，闸门也没法拿它判
+        return HookResult(1, [f"✗ 网站现在读的是 {settings.kb_root}，不是这个仓库，推上来也看不到：这次推送没有收"])
     actor = pusher or "unknown"
     conn = open_conn()
     try:
@@ -237,7 +239,7 @@ def post_receive(
         except GitError as exc:
             lines.append(f"✗ git 同步失败，服务继续用旧索引：{exc}")
         last = main[-1]
-        audit.record(
+        audit.record_done(
             conn,
             pusher or "unknown",
             "git_push",

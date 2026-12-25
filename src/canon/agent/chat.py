@@ -694,9 +694,5 @@ def _audit(
     }
     for key, value in (extra or {}).items():
         detail.setdefault(key, value)
-    audit.record(
-        conn,
-        actor=viewer.user_id or "?",
-        action="agent_ask",
-        detail=detail,
-    )
+    # 回答的字已经全部发出去了：为一行流水把流掐断，浏览器等不到结束事件，会当成网络故障
+    audit.record_done(conn, viewer.user_id or "?", "agent_ask", detail)

@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime
 
 import pytest
+from burst_helpers import burst, slow_verify
 
 from canon.core.db import connect, init_schema
 from canon.identity import auth as identity_auth
@@ -103,6 +104,19 @@ def test_five_failures_lock_the_window_then_expire(make_account, login):
         json={"old_password": "pw-123456", "new_password": NEW_PW},
     )
     assert r.status_code == 200
+
+
+def test_a_burst_of_simultaneous_guesses_still_gets_only_five_tries(make_account, login, monkeypatch):
+    make_account("lisi", ["dev"])
+    c = login("lisi")
+    tried = slow_verify(monkeypatch)
+
+    codes = burst(12, lambda: c.put(
+        "/api/session/password", json={"old_password": "wrong", "new_password": NEW_PW}
+    ).status_code)
+
+    assert sorted(codes) == [403] * 5 + [429] * 7
+    assert len(tried) == 5
 
 
 def test_success_clears_the_failure_counter(make_account, login):

@@ -18,6 +18,7 @@ import sqlite3
 import time
 from typing import Any
 
+import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -136,7 +137,7 @@ def _run(name: str, /, **kwargs: Any) -> str:
         except Exception as exc:
             used(usage.FAILED, f"{type(exc).__name__}: {exc}")
             raise
-        audit.record(
+        audit.record_done(  # 工具已经跑完了：write_kb 落了库再报失败，agent 会重写一遍
             conn,
             actor=viewer.user_id or "?",
             action="mcp_tool",
@@ -165,7 +166,8 @@ def build_server() -> MCPServer:
     server = MCPServer(name="canon", instructions=INSTRUCTIONS)
     wrappers = toolspec.build_wrappers(_run)
     for name in toolspec.names("mcp"):
-        server.add_tool(wrappers[name], name=name)
+        # 结果就是一段 JSON 文本。不关掉的话 SDK 会按 ``-> str`` 再把它整段放一份进 structuredContent
+        server.add_tool(wrappers[name], name=name, structured_output=False)
     return server
 
 
@@ -215,6 +217,21 @@ def agent_label(user_agent: str | None, token_name: str | None) -> str:
     return f"{product} (token: {name})"
 
 
+def _authenticate(settings: Settings, plain: str) -> tuple[Viewer | None, Settings]:
+    """token → (谁, 这一次请求用的配置)；认不出是 ``(None, 底配置)``。同步的，在工作线程里跑。"""
+    conn = connect(settings.db_path)
+    try:
+        ensure_schema(conn)
+        principal = resolve_api_token(conn, plain)
+        if principal is None:
+            return None, settings
+        # token 的写开关与备注一起进 Viewer；配置每次现取：后台保存之后这一条请求起就是新值
+        # （认出身份之后才取，认不出的不多开一次库）
+        return viewer_for_principal(conn, principal), appconfig.effective(conn, settings)
+    finally:
+        conn.close()
+
+
 class _AuthMiddleware:
     """在进入 MCP 协议层之前把 Bearer token 解析成 Viewer。"""
 
@@ -237,17 +254,8 @@ class _AuthMiddleware:
         viewer = None
         live = self.settings
         if auth.lower().startswith("bearer "):
-            conn = connect(self.settings.db_path)
-            try:
-                ensure_schema(conn)
-                principal = resolve_api_token(conn, auth[7:].strip())
-                if principal is not None:
-                    # token 的写开关与备注一起进 Viewer
-                    viewer = viewer_for_principal(conn, principal)
-                    # 配置每次现取：后台保存之后这一条请求起就是新值（认出身份之后才取，认不出的不多开一次库）
-                    live = appconfig.effective(conn, self.settings)
-            finally:
-                conn.close()
+            # 要查库、偶尔还要写一笔 last_used：在事件循环里做的话，写锁被占多久，全站就一起停多久
+            viewer, live = await anyio.to_thread.run_sync(_authenticate, self.settings, auth[7:].strip())
         ip = (scope.get("client") or ("",))[0] or ""
         if viewer is None:
             if auth:

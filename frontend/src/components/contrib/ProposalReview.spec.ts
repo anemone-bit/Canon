@@ -16,6 +16,7 @@ vi.mock('../../api', async () => {
 })
 
 import { ApiError } from '../../api'
+import { useNav } from '../../stores/nav'
 import { useSession } from '../../stores/session'
 import { useToast } from '../../stores/toast'
 import ProposalReview from './ProposalReview.vue'
@@ -65,6 +66,7 @@ function me(over: Partial<Session> = {}) {
 }
 
 let wrapper: VueWrapper | null = null
+const refreshNav = vi.fn()
 
 async function mountReview() {
   wrapper = mount(ProposalReview, { props: { id: 12 }, attachTo: document.body })
@@ -78,6 +80,8 @@ beforeEach(() => {
   setActivePinia(createPinia())
   for (const fn of [proposal, approve, reject, session]) fn.mockReset()
   session.mockResolvedValue(null)
+  refreshNav.mockReset().mockResolvedValue(undefined)
+  useNav().refresh = refreshNav
 })
 
 afterEach(() => {
@@ -173,7 +177,7 @@ describe('审核台 · 一份提案', () => {
     expect(w.emitted('changed')).toHaveLength(1)
   })
 
-  it('通过了但没落成盘：常驻的黄色提示，原话带上原因', async () => {
+  it('通过了但还没完成：常驻的黄色提示，原话带上原因', async () => {
     me()
     proposal.mockResolvedValue(p())
     approve.mockResolvedValue(p({ status: 'approved_pending_push', publish_error: '推不上去' }))
@@ -181,7 +185,57 @@ describe('审核台 · 一份提案', () => {
     await button(w, '通过并落库')!.trigger('click')
     await flushPromises()
     expect(useToast().items.map((t) => [t.text, t.tone, t.sticky])).toEqual([
-      ['提案 #12 已通过，但没落成盘：推不上去', 'warn', true],
+      ['提案 #12 已通过，但还没完成：推不上去', 'warn', true],
     ])
+  })
+
+  it('通过了：侧栏的清单跟着重取；拒绝没动到库，不取', async () => {
+    me()
+    proposal.mockResolvedValue(p())
+    reject.mockResolvedValue(p({ status: 'rejected' }))
+    approve.mockResolvedValue(p({ status: 'merged', commit_sha: 'abcdef012345' }))
+    const w = await mountReview()
+    await w.get('.acts textarea').setValue('还有三处在引用')
+    await button(w, '拒绝')!.trigger('click')
+    await flushPromises()
+    expect(refreshNav).not.toHaveBeenCalled()
+    await button(w, '通过并落库')!.trigger('click')
+    await flushPromises()
+    expect(refreshNav).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('审核台 · 上一份提案还没返回就去看下一份', () => {
+  async function moveOn(settle: (done: { ok: (v: unknown) => void; fail: (e: unknown) => void }) => void) {
+    me()
+    proposal.mockImplementation(async (id: number) => p({ id }))
+    let done!: { ok: (v: unknown) => void; fail: (e: unknown) => void }
+    approve.mockImplementationOnce(() => new Promise((ok, fail) => (done = { ok, fail })))
+    const w = await mountReview()
+    await button(w, '通过并落库')!.trigger('click')
+    await w.setProps({ id: 13 })
+    await flushPromises()
+    expect(button(w, '拒绝')!.attributes('disabled')).toBeUndefined()
+    const box = w.get('.acts textarea').element as HTMLTextAreaElement
+    await w.get('.acts textarea').setValue('我给第二份写的意见')
+    box.focus()
+    settle(done)
+    await flushPromises()
+    return { w, box: w.get('.acts textarea').element as HTMLTextAreaElement }
+  }
+
+  it('上一份通过了：提示与列表照旧，下一份刚写的意见、焦点都不动', async () => {
+    const { w, box } = await moveOn((done) => done.ok(p({ status: 'merged', commit_sha: 'abcdef012345' })))
+    expect(useToast().items.map((t) => t.text)).toEqual(['提案 #12 已落库：abcdef0123'])
+    expect(w.emitted('changed')).toHaveLength(1)
+    expect(box.value).toBe('我给第二份写的意见')
+    expect(document.activeElement).toBe(box)
+  })
+
+  it('上一份没成：原因用提示说清是哪一份，不画在下一份下面', async () => {
+    const { w, box } = await moveOn((done) => done.fail(new ApiError(409, '目标已经被改过')))
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+    expect(box.value).toBe('我给第二份写的意见')
+    expect(useToast().items.map((t) => [t.text, t.tone, t.sticky])).toEqual([['提案 #12：目标已经被改过', 'bad', true]])
   })
 })

@@ -5,6 +5,7 @@ import { computed, ref, shallowRef, watch } from 'vue'
 import AsyncBlock from '../AsyncBlock.vue'
 import ContributeDialog from '../contrib/ContributeDialog.vue'
 import EmptyState from '../EmptyState.vue'
+import MoreRows from './MoreRows.vue'
 import Segmented from '../Segmented.vue'
 import { NotFound, api } from '../../api'
 import { canReview, writebackOn } from '../../lib/access'
@@ -19,6 +20,7 @@ import {
   splitResolved,
   visibleDirsOf,
 } from '../../lib/gaps'
+import { useLongList } from '../../lib/longList'
 import { useAsync } from '../../lib/useAsync'
 import { useNav } from '../../stores/nav'
 import { useSession } from '../../stores/session'
@@ -37,7 +39,7 @@ import type { ContributionItem, GapItem, GapList, GapStatus } from '../../types'
  *
  * 取数的时机：不存在文档与用户报的缺失一挂上就取（便宜，卡片数字要用）；admin 的「搜不到的词」每次要后端复核最多
  * 100 条（100 次检索），所以**第一次亮出来才取**（`active` 第一次为真），之后只在它自己的切换 / 动作里重取。
- * 单独用、不传 `active` 时就是一直亮着，一挂上就取。
+ * 单独用、不传 `active` 时就是一直亮着，一挂上就取。没亮着的时候只取数、算数字，三栏都不画。
  */
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
 const emit = defineEmits<{ count: [n: number] }>()
@@ -291,6 +293,8 @@ function contributionHref(id: number): string | null {
 // ── 被引用的不存在文档 / 用户报的缺失 ────────────────────────
 
 const targets = useAsync(() => api.missingTargets())
+/** 另外两栏后端各限一百条，只有这一栏没有上限。 */
+const targetList = useLongList(() => targets.data.value?.items ?? [])
 /** 写回没开时不请求：后端回的也是空表，这一栏画「写回未开启」。 */
 const reports = useAsync<{ items: ContributionItem[] }>(async () =>
   wbOn.value ? api.missingReports() : { items: [] },
@@ -313,227 +317,230 @@ watch(total, (n) => emit('count', n), { immediate: true })
 
 <template>
   <div class="gaps" :class="{ noterms: !admin }">
-    <!-- ── 搜不到的词（仅 admin） ── -->
-    <section v-if="admin" class="gcol gterms" data-col="terms" aria-labelledby="gaps-terms">
-      <header class="ghead">
-        <h2 id="gaps-terms">搜不到的词</h2>
-        <p class="hint">
-          近来被搜过、却没有结果的词，只有管理员看得到。打开时按你自己的可见范围现搜一遍：现在能搜到的不算缺口。
-        </p>
-      </header>
+    <template v-if="active">
+      <!-- ── 搜不到的词（仅 admin） ── -->
+      <section v-if="admin" class="gcol gterms" data-col="terms" aria-labelledby="gaps-terms">
+        <header class="ghead">
+          <h2 id="gaps-terms">搜不到的词</h2>
+          <p class="hint">
+            近来被搜过、却没有结果的词，只有管理员看得到。打开时按你自己的可见范围现搜一遍：现在能搜到的不算缺口。
+          </p>
+        </header>
 
-      <div class="gtools">
-        <Segmented v-model="status" :options="STATUS_OPTIONS" label="状态" />
-        <label class="showall"><input v-model="showAll" type="checkbox" />显示全部</label>
-      </div>
+        <div class="gtools">
+          <Segmented v-model="status" :options="STATUS_OPTIONS" label="状态" />
+          <label class="showall"><input v-model="showAll" type="checkbox" />显示全部</label>
+        </div>
 
-      <!-- 待关联的提示贴在各自那一行下面；这里只放当前清单里找不到那一行的（比如切到了别的状态） -->
-      <div v-for="p in strayPending" :key="p.gap.id" class="notice notice-warn linkfail" role="alert">
-        <span>
-          贡献 #{{ p.contributionId }} 已提交，但关联这条缺口失败（{{ reasonText(p.reason) }}）。
-        </span>
-        <button type="button" class="small" :disabled="p.busy" @click="retryLink(p)">重试关联</button>
-      </div>
+        <!-- 待关联的提示贴在各自那一行下面；这里只放当前清单里找不到那一行的（比如切到了别的状态） -->
+        <div v-for="p in strayPending" :key="p.gap.id" class="notice notice-warn linkfail" role="alert">
+          <span>
+            贡献 #{{ p.contributionId }} 已提交，但关联这条缺口失败（{{ reasonText(p.reason) }}）。
+          </span>
+          <button type="button" class="small" :disabled="p.busy" @click="retryLink(p)">重试关联</button>
+        </div>
 
-      <AsyncBlock :loading="terms.loading.value" :error="terms.error.value" width="none" :rows="3" @retry="terms.reload">
-        <p v-if="truncatedText" class="hint trunc">{{ truncatedText }}</p>
-        <div v-if="hasTermRows" class="tablewrap">
-          <table class="table gtable">
-            <thead>
-              <tr>
-                <th>词</th>
-                <th>次数</th>
-                <th>天数</th>
-                <th>渠道</th>
-                <th>最近一次</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody v-for="g in termGroups" :key="g.key">
-              <tr v-if="g.key === 'resolved'" class="grouphead">
-                <td colspan="6">
-                  <div class="gh">
-                    <span class="gtitle">现在能搜到了</span>
-                    <span class="hint">（{{ g.rows.length }} 条，不算缺口）</span>
-                    <button type="button" class="small" :disabled="clearing" @click="clearResolved">清掉已解决</button>
-                  </div>
-                </td>
-              </tr>
-              <template v-for="item in g.rows" :key="item.id">
-                <tr :data-gap="item.id" :class="{ resolvedrow: item.resolved }">
-                  <td class="termcell">
-                    <span class="termtext">{{ item.text }}</span>
-                    <span v-if="item.kind === 'term'" class="tagchip">单词</span>
-                    <span v-if="item.resolved" class="sub">现在命中 {{ item.hits }} 篇</span>
-                    <span v-if="item.note" class="sub">备注：{{ item.note }}</span>
-                  </td>
-                  <td class="num">{{ item.n }}</td>
-                  <td class="num">{{ item.days }}</td>
-                  <td>{{ channelsLabel(item.channels) || '—' }}</td>
-                  <td class="num nowrap">{{ when(item.last_at) }}</td>
-                  <td class="rowacts">
-                    <template v-if="confirming === item.id">
-                      <button type="button" class="small danger" :disabled="acting !== null" @click="confirmDelete(item)">
-                        确认删除
-                      </button>
-                      <button type="button" class="small ghost" @click="confirming = null">取消</button>
-                    </template>
-                    <template v-else>
-                      <template v-if="item.status === 'tracked' && item.contribution_id">
-                        <RouterLink v-if="contributionHref(item.contribution_id)" :to="contributionHref(item.contribution_id)!">
-                          贡献 #{{ item.contribution_id }}
-                        </RouterLink>
-                        <span v-else>贡献 #{{ item.contribution_id }}</span>
-                      </template>
-                      <span v-for="p in pendingOf(item.id)" :key="p.gap.id" class="pendingnote">
-                        贡献 #{{ p.contributionId }} 已提交，{{ p.busy ? '正在关联…' : '待关联' }}
-                      </span>
-                      <button
-                        v-if="wbOn && item.status === 'open' && !item.resolved && !pendingById.has(item.id)"
-                        type="button"
-                        class="small"
-                        :disabled="acting !== null"
-                        @click="startConvert(item)"
-                      >
-                        转成贡献
-                      </button>
-                      <button
-                        v-if="item.status === 'open' && !item.resolved"
-                        type="button"
-                        class="small"
-                        :disabled="acting !== null"
-                        @click="startDismiss(item.id)"
-                      >
-                        忽略
-                      </button>
-                      <button type="button" class="small ghost danger" :disabled="acting !== null" @click="startDelete(item.id)">
-                        删除
-                      </button>
-                    </template>
+        <AsyncBlock :loading="terms.loading.value" :error="terms.error.value" width="none" :rows="3" @retry="terms.reload">
+          <p v-if="truncatedText" class="hint trunc">{{ truncatedText }}</p>
+          <div v-if="hasTermRows" class="tablewrap">
+            <table class="table gtable">
+              <thead>
+                <tr>
+                  <th>词</th>
+                  <th>次数</th>
+                  <th>天数</th>
+                  <th>渠道</th>
+                  <th>最近一次</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody v-for="g in termGroups" :key="g.key">
+                <tr v-if="g.key === 'resolved'" class="grouphead">
+                  <td colspan="6">
+                    <div class="gh">
+                      <span class="gtitle">现在能搜到了</span>
+                      <span class="hint">（{{ g.rows.length }} 条，不算缺口）</span>
+                      <button type="button" class="small" :disabled="clearing" @click="clearResolved">清掉已解决</button>
+                    </div>
                   </td>
                 </tr>
-                <template v-for="p in pendingOf(item.id).filter((q) => q.reason)" :key="p.gap.id">
-                  <tr class="linkfailrow">
-                    <td colspan="6">
-                      <div class="notice notice-warn linkfail" role="alert">
-                        <span>
-                          贡献 #{{ p.contributionId }} 已提交，但关联这条缺口失败（{{ reasonText(p.reason) }}）。
+                <template v-for="item in g.rows" :key="item.id">
+                  <tr :data-gap="item.id" :class="{ resolvedrow: item.resolved }">
+                    <td class="termcell">
+                      <span class="termtext">{{ item.text }}</span>
+                      <span v-if="item.kind === 'term'" class="tagchip">单词</span>
+                      <span v-if="item.resolved" class="sub">现在命中 {{ item.hits }} 篇</span>
+                      <span v-if="item.note" class="sub">备注：{{ item.note }}</span>
+                    </td>
+                    <td class="num">{{ item.n }}</td>
+                    <td class="num">{{ item.days }}</td>
+                    <td>{{ channelsLabel(item.channels) || '—' }}</td>
+                    <td class="num nowrap">{{ when(item.last_at) }}</td>
+                    <td class="rowacts">
+                      <template v-if="confirming === item.id">
+                        <button type="button" class="small danger" :disabled="acting !== null" @click="confirmDelete(item)">
+                          确认删除
+                        </button>
+                        <button type="button" class="small ghost" @click="confirming = null">取消</button>
+                      </template>
+                      <template v-else>
+                        <template v-if="item.status === 'tracked' && item.contribution_id">
+                          <RouterLink v-if="contributionHref(item.contribution_id)" :to="contributionHref(item.contribution_id)!">
+                            贡献 #{{ item.contribution_id }}
+                          </RouterLink>
+                          <span v-else>贡献 #{{ item.contribution_id }}</span>
+                        </template>
+                        <span v-for="p in pendingOf(item.id)" :key="p.gap.id" class="pendingnote">
+                          贡献 #{{ p.contributionId }} 已提交，{{ p.busy ? '正在关联…' : '待关联' }}
                         </span>
-                        <button type="button" class="small" :disabled="p.busy" @click="retryLink(p)">重试关联</button>
-                      </div>
+                        <button
+                          v-if="wbOn && item.status === 'open' && !item.resolved && !pendingById.has(item.id)"
+                          type="button"
+                          class="small"
+                          :disabled="acting !== null"
+                          @click="startConvert(item)"
+                        >
+                          转成贡献
+                        </button>
+                        <button
+                          v-if="item.status === 'open' && !item.resolved"
+                          type="button"
+                          class="small"
+                          :disabled="acting !== null"
+                          @click="startDismiss(item.id)"
+                        >
+                          忽略
+                        </button>
+                        <button type="button" class="small ghost danger" :disabled="acting !== null" @click="startDelete(item.id)">
+                          删除
+                        </button>
+                      </template>
+                    </td>
+                  </tr>
+                  <template v-for="p in pendingOf(item.id).filter((q) => q.reason)" :key="p.gap.id">
+                    <tr class="linkfailrow">
+                      <td colspan="6">
+                        <div class="notice notice-warn linkfail" role="alert">
+                          <span>
+                            贡献 #{{ p.contributionId }} 已提交，但关联这条缺口失败（{{ reasonText(p.reason) }}）。
+                          </span>
+                          <button type="button" class="small" :disabled="p.busy" @click="retryLink(p)">重试关联</button>
+                        </div>
+                      </td>
+                    </tr>
+                  </template>
+                  <tr v-if="dismissing === item.id" class="inlineform">
+                    <td colspan="6">
+                      <input
+                        v-model="dismissNote"
+                        class="notebox"
+                        maxlength="200"
+                        aria-label="忽略的备注"
+                        placeholder="备注（可空），比如：这是别的系统的词"
+                        autocomplete="off"
+                        @keydown.enter="onNoteEnter($event, item)"
+                      />
+                      <button type="button" class="small primary" :disabled="acting !== null" @click="confirmDismiss(item)">
+                        确认忽略
+                      </button>
+                      <button type="button" class="small ghost" @click="dismissing = null">取消</button>
                     </td>
                   </tr>
                 </template>
-                <tr v-if="dismissing === item.id" class="inlineform">
-                  <td colspan="6">
-                    <input
-                      v-model="dismissNote"
-                      class="notebox"
-                      maxlength="200"
-                      aria-label="忽略的备注"
-                      placeholder="备注（可空），比如：这是别的系统的词"
-                      autocomplete="off"
-                      @keydown.enter="onNoteEnter($event, item)"
-                    />
-                    <button type="button" class="small primary" :disabled="acting !== null" @click="confirmDismiss(item)">
-                      确认忽略
-                    </button>
-                    <button type="button" class="small ghost" @click="dismissing = null">取消</button>
+              </tbody>
+            </table>
+          </div>
+          <EmptyState
+            v-else
+            class="emptycard"
+            :icon="SearchX"
+            :title="EMPTY_TERMS[terms.data.value?.status ?? status]"
+            :text="emptyTermsText"
+          />
+        </AsyncBlock>
+      </section>
+
+      <!-- ── 被引用的不存在文档 ── -->
+      <section class="gcol gtargets" data-col="targets" aria-labelledby="gaps-targets">
+        <header class="ghead">
+          <h2 id="gaps-targets">被引用的不存在文档</h2>
+          <p class="hint">多篇文档都链向、却还没有的名字：写文档的人认为「这里该有一篇」。</p>
+        </header>
+        <AsyncBlock :loading="targets.loading.value" :error="targets.error.value" width="none" :rows="3" @retry="targets.reload">
+          <div v-if="targets.data.value?.items.length" class="tablewrap">
+            <table class="table gtable">
+              <thead>
+                <tr>
+                  <th>目标</th>
+                  <th>被引用</th>
+                  <th>来源</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="t in targetList.rows" :key="t.target">
+                  <td><code class="bad">{{ brokenTarget(t.target) }}</code></td>
+                  <td class="num">{{ t.count }}</td>
+                  <td class="srcs">
+                    <template v-for="(s, i) in t.sources" :key="s.path">
+                      <RouterLink :to="docLinkOfPath(s.path)" :title="s.path">{{ s.title || s.path }}</RouterLink
+                      ><span v-if="i < t.sources.length - 1">、</span>
+                    </template>
+                    <span v-if="t.count > t.sources.length" class="sub"> 等 {{ t.count }} 篇</span>
                   </td>
                 </tr>
-              </template>
-            </tbody>
-          </table>
-        </div>
+              </tbody>
+            </table>
+          </div>
+          <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" title="没有被引用的不存在文档" />
+          <MoreRows v-if="targetList.rest" :rest="targetList.rest" @more="targetList.more" />
+        </AsyncBlock>
+      </section>
+
+      <!-- ── 用户报的缺失 ── -->
+      <section class="gcol greports" data-col="reports" aria-labelledby="gaps-reports">
+        <header class="ghead">
+          <h2 id="gaps-reports">用户报的缺失</h2>
+          <p class="hint">文档页与问答里报的「缺了什么」，还没处理完的。</p>
+        </header>
         <EmptyState
-          v-else
+          v-if="!wbOn"
           class="emptycard"
-          :icon="SearchX"
-          :title="EMPTY_TERMS[terms.data.value?.status ?? status]"
-          :text="emptyTermsText"
+          :icon="PowerOff"
+          title="写回未开启"
+          text="开启写回后，用户报的缺失会列在这里。"
         />
-      </AsyncBlock>
-    </section>
-
-    <!-- ── 被引用的不存在文档 ── -->
-    <section class="gcol gtargets" data-col="targets" aria-labelledby="gaps-targets">
-      <header class="ghead">
-        <h2 id="gaps-targets">被引用的不存在文档</h2>
-        <p class="hint">多篇文档都链向、却还没有的名字：写文档的人认为「这里该有一篇」。</p>
-      </header>
-      <AsyncBlock :loading="targets.loading.value" :error="targets.error.value" width="none" :rows="3" @retry="targets.reload">
-        <div v-if="targets.data.value?.items.length" class="tablewrap">
-          <table class="table gtable">
-            <thead>
-              <tr>
-                <th>目标</th>
-                <th>被引用</th>
-                <th>来源</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="t in targets.data.value.items" :key="t.target">
-                <td><code class="bad">{{ brokenTarget(t.target) }}</code></td>
-                <td class="num">{{ t.count }}</td>
-                <td class="srcs">
-                  <template v-for="(s, i) in t.sources" :key="s.path">
-                    <RouterLink :to="docLinkOfPath(s.path)" :title="s.path">{{ s.title || s.path }}</RouterLink
-                    ><span v-if="i < t.sources.length - 1">、</span>
-                  </template>
-                  <span v-if="t.count > t.sources.length" class="sub"> 等 {{ t.count }} 篇</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" title="没有被引用的不存在文档" />
-      </AsyncBlock>
-    </section>
-
-    <!-- ── 用户报的缺失 ── -->
-    <section class="gcol greports" data-col="reports" aria-labelledby="gaps-reports">
-      <header class="ghead">
-        <h2 id="gaps-reports">用户报的缺失</h2>
-        <p class="hint">文档页与问答里报的「缺了什么」，还没处理完的。</p>
-      </header>
-      <EmptyState
-        v-if="!wbOn"
-        class="emptycard"
-        :icon="PowerOff"
-        title="写回未开启"
-        text="开启写回后，用户报的缺失会列在这里。"
-      />
-      <AsyncBlock v-else :loading="reports.loading.value" :error="reports.error.value" width="none" :rows="3" @retry="reports.reload">
-        <div v-if="reports.data.value?.items.length" class="tablewrap">
-          <table class="table gtable">
-            <thead>
-              <tr>
-                <th>编号</th>
-                <th>目录</th>
-                <th>说明</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="r in reports.data.value.items" :key="r.id">
-                <td class="num nowrap">
-                  <RouterLink v-if="reportLink(r, me, reviewer)" :to="reportLink(r, me, reviewer)!">#{{ r.id }}</RouterLink>
-                  <template v-else>#{{ r.id }}</template>
-                </td>
-                <td>
-                  <code>{{ dirLabel(r.dir) }}</code>
-                </td>
-                <td class="sum">{{ r.summary }}</td>
-                <td>
-                  <span class="badge" :class="`badge-${statusBadge(r.status).tone}`">{{ statusBadge(r.status).label }}</span>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" title="没有用户报的缺失" />
-      </AsyncBlock>
-    </section>
+        <AsyncBlock v-else :loading="reports.loading.value" :error="reports.error.value" width="none" :rows="3" @retry="reports.reload">
+          <div v-if="reports.data.value?.items.length" class="tablewrap">
+            <table class="table gtable">
+              <thead>
+                <tr>
+                  <th>编号</th>
+                  <th>目录</th>
+                  <th>说明</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in reports.data.value.items" :key="r.id">
+                  <td class="num nowrap">
+                    <RouterLink v-if="reportLink(r, me, reviewer)" :to="reportLink(r, me, reviewer)!">#{{ r.id }}</RouterLink>
+                    <template v-else>#{{ r.id }}</template>
+                  </td>
+                  <td>
+                    <code>{{ dirLabel(r.dir) }}</code>
+                  </td>
+                  <td class="sum">{{ r.summary }}</td>
+                  <td>
+                    <span class="badge" :class="`badge-${statusBadge(r.status).tone}`">{{ statusBadge(r.status).label }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <EmptyState v-else class="emptycard" :icon="CircleCheck" tone="ok" title="没有用户报的缺失" />
+        </AsyncBlock>
+      </section>
+    </template>
 
     <!-- 不挂文档的反馈对话框：类型固定「缺了什么」、说明预填缺口描述、目录在自己看得见的目录里选（默认根目录） -->
     <ContributeDialog

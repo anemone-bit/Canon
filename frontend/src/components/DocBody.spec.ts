@@ -133,4 +133,66 @@ describe('mermaid 图跟着深浅色', () => {
     await flushPromises()
     expect(seen).toHaveLength(2)
   })
+
+  it('语法有误的那张：留着源码、说一句没画出来；同页别的图照常画，切深浅色也不重复提示', async () => {
+    // 真的 mermaid 先把块清空才抛异常，全部画完再把第一个异常抛出来
+    mermaidApi.run.mockImplementation(async ({ nodes }: { nodes: HTMLElement[] }) => {
+      let failed = false
+      for (const node of nodes) {
+        const source = node.textContent ?? ''
+        node.setAttribute('data-processed', 'true')
+        node.innerHTML = ''
+        if (source.startsWith('graph')) node.innerHTML = '<svg></svg>'
+        else failed = true
+      }
+      if (failed) throw new Error('Parse error on line 1')
+    })
+    const { wrapper } = await mountWith(
+      '<pre class="mermaid">grahp TD; A--&gt;B</pre><pre class="mermaid">graph TD; A--&gt;B</pre>',
+    )
+    await flushPromises()
+    // 不关掉的话 mermaid 会在页面上画一张英文的「Syntax error」炸弹图
+    expect(mermaidApi.initialize).toHaveBeenLastCalledWith(
+      expect.objectContaining({ suppressErrorRendering: true }),
+    )
+    const [bad, good] = wrapper.findAll('pre.mermaid')
+    expect(bad.text()).toBe('grahp TD; A-->B')
+    expect(good.html()).toContain('<svg>')
+    expect(wrapper.findAll('.mermaid-failed').map((n) => n.text())).toEqual([
+      '这张图没画出来，多半是语法有误。下面是它的源码。',
+    ])
+
+    document.documentElement.dataset.theme = 'dark'
+    await flushPromises()
+    expect(wrapper.findAll('pre.mermaid')[0].text()).toBe('grahp TD; A-->B')
+    expect(wrapper.findAll('.mermaid-failed')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('还没画完就切了深浅色：两遍不抢同一块，画好的图上不会多出「没画出来」', async () => {
+    // 真的 mermaid 一张张排队画，先来的先画完
+    const waiting: (() => void)[] = []
+    mermaidApi.run.mockImplementation(async ({ nodes }: { nodes: HTMLElement[] }) => {
+      for (const node of nodes) {
+        if (node.hasAttribute('data-processed')) continue
+        node.setAttribute('data-processed', 'true')
+        await new Promise<void>((resolve) => waiting.push(resolve))
+        node.innerHTML = '<svg></svg>'
+      }
+    })
+    const { wrapper } = await mountWith(
+      '<pre class="mermaid">graph TD; A--&gt;B</pre><pre class="mermaid">graph TD; C--&gt;D</pre>',
+    )
+    await flushPromises()
+    document.documentElement.dataset.theme = 'dark'
+    await flushPromises()
+    while (waiting.length) {
+      waiting.shift()!()
+      await flushPromises()
+    }
+    expect(wrapper.findAll('pre.mermaid svg')).toHaveLength(2)
+    expect(wrapper.findAll('.mermaid-failed')).toHaveLength(0)
+    expect(mermaidApi.initialize).toHaveBeenLastCalledWith(expect.objectContaining({ theme: 'dark' }))
+    wrapper.unmount()
+  })
 })

@@ -17,7 +17,7 @@ from typing import Any
 import yaml
 
 _FM_RE = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
-_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*?)[ \t]*$")
+_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
 _ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
 
 
@@ -66,7 +66,7 @@ def _fallback_parse(block: str) -> dict[str, Any]:
             continue
         m = _KEY_RE.match(line.rstrip("\r"))
         if m:
-            out[m.group(1)] = m.group(2)
+            out[m.group(1)] = m.group(2).rstrip(" \t")
     return out
 
 

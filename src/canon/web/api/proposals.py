@@ -87,12 +87,12 @@ class ReviewNote(BaseModel):
     note: str = ""
 
 
-def _detail(conn, p: store.Proposal, publish_error: str | None = None) -> dict[str, Any]:
+def _detail(conn, viewer, p: store.Proposal, publish_error: str | None = None) -> dict[str, Any]:
     return {
         **p.as_dict(),
         "content": p.content,
-        "diff": store.diff_for(conn, p),
-        # 已通过但没落成盘时，得让人看见原因——状态停在 approved_pending_push，
+        "diff": store.diff_for(conn, viewer, p),
+        # 已通过但还没完成时，得让人看见原因——状态停在 approved_pending_push，
         # 页面上还能重推。吞掉这句话，人只会对着一个「已通过」发呆。
         "publish_error": publish_error,
     }
@@ -111,12 +111,12 @@ def list_all(
     非 admin 静默降级为 mine。"""
     if scope == "review":
         items = store.list_reviewable(conn, viewer)
-        return {"scope": "review", "proposals": [_detail(conn, p) for p in items]}
+        return {"scope": "review", "proposals": [_detail(conn, viewer, p) for p in items]}
     author = None if (scope == "all" and viewer.is_admin) else (viewer.user_id or "")
     items = store.list_proposals(conn, status=status, author=author)
     return {
         "scope": "all" if author is None else "mine",
-        "proposals": [_detail(conn, p) for p in items],
+        "proposals": [_detail(conn, viewer, p) for p in items],
     }
 
 
@@ -181,7 +181,7 @@ def create(
             )
 
     if not body.apply:
-        return _detail(conn, p)
+        return _detail(conn, viewer, p)
     return _apply_now(conn, viewer, settings, p, body.rationale)
 
 
@@ -203,7 +203,7 @@ def _apply_now(conn, viewer, settings, p: store.Proposal, note: str) -> dict[str
     )
     error = _publish_quietly(conn, p, settings, viewer, change_type="admin")
     fresh = store.get(conn, p.id)
-    return _detail(conn, fresh, error) if fresh else {}
+    return _detail(conn, viewer, fresh, error) if fresh else {}
 
 
 def _visible(conn, viewer, proposal_id: int) -> store.Proposal:
@@ -215,7 +215,7 @@ def _visible(conn, viewer, proposal_id: int) -> store.Proposal:
 
 @router.get("/{proposal_id}")
 def read_one(conn: ConnDep, viewer: ApiViewerDep, proposal_id: int) -> dict[str, Any]:
-    return _detail(conn, _visible(conn, viewer, proposal_id))
+    return _detail(conn, viewer, _visible(conn, viewer, proposal_id))
 
 
 @router.post("/{proposal_id}/approve")
@@ -238,7 +238,7 @@ def approve(
     # 审核已在页面上完成，直接 commit + push（不再走 MR）
     error = _publish_quietly(conn, p, settings, viewer)
     fresh = store.get(conn, proposal_id)
-    return _detail(conn, fresh, error) if fresh else {}
+    return _detail(conn, viewer, fresh, error) if fresh else {}
 
 
 @router.post("/{proposal_id}/reject")
@@ -260,7 +260,7 @@ def reject(
         raise HTTPException(status_code=404, detail="not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return _detail(conn, p)
+    return _detail(conn, viewer, p)
 
 
 @router.post("/{proposal_id}/retry")
@@ -303,4 +303,4 @@ def retry(
             ),
         ) from exc
     fresh = store.get(conn, proposal_id)
-    return _detail(conn, fresh) if fresh else {}
+    return _detail(conn, viewer, fresh) if fresh else {}

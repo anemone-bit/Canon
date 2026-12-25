@@ -176,7 +176,10 @@ def build_wrappers(run: Runner) -> dict[str, Callable[..., str]]:
         return run("get_doc", basename=basename, section=section, raw=raw)
 
     def get_service_facts(service: str) -> str:
-        """服务事实档案 + 该服务全部文档按 zone 分组。查某个服务先来这里。"""
+        """服务事实档案 + 该服务全部文档按 zone 分组。查某个服务先来这里。
+
+        档案太长时不回正文，只回 outline（body_omitted=true），按里面的 heading 用 get_doc 取。
+        """
         return run("get_service_facts", service=service)
 
     def find_api(

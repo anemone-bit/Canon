@@ -19,7 +19,7 @@ import pytest
 from canon.core.db import connect, init_schema
 from canon.indexing.gitsync import head_sha
 from canon.indexing.indexer import Indexer
-from canon.parse.terms import rebuild_terms
+from canon.indexing.passes import count_terms, store_terms
 
 
 def _git(repo, *args):
@@ -227,7 +227,7 @@ def test_incremental_matches_a_full_rebuild(tmp_path, conn, kb_repo):
 # ── 词频：只重算点到的目录 ─────────────────────────────────────────
 
 
-def test_rebuild_terms_limited_to_dirs_leaves_other_dirs_alone(indexed_mini):
+def test_storing_terms_of_some_dirs_leaves_other_dirs_alone(indexed_mini):
     conn, _ = indexed_mini
     conn.execute(
         "INSERT INTO dir_term (dir, visibility, zone, term, n, docs) "
@@ -235,7 +235,7 @@ def test_rebuild_terms_limited_to_dirs_leaves_other_dirs_alone(indexed_mini):
     )
     conn.execute("DELETE FROM dir_term WHERE dir = 'llm/services'")
 
-    rebuild_terms(conn, "public", dirs={"llm/services"})
+    store_terms(conn, "public", count_terms([("llm/services", "llm", "订单 订单 支付")]), dirs={"llm/services"})
 
     assert conn.execute(
         "SELECT count(*) FROM dir_term WHERE dir = 'program/databases' AND term = '哨兵词'"
@@ -245,14 +245,14 @@ def test_rebuild_terms_limited_to_dirs_leaves_other_dirs_alone(indexed_mini):
     ).fetchone()[0] > 0, "点到的目录要重算出来"
 
 
-def test_rebuild_terms_clears_a_dir_that_has_no_documents_left(indexed_mini):
+def test_storing_terms_clears_a_dir_that_has_no_documents_left(indexed_mini):
     conn, _ = indexed_mini
     conn.execute(
         "INSERT INTO dir_term (dir, visibility, zone, term, n, docs) "
         "VALUES ('gone/dir', 'public', 'gone', '旧词', 3, 1)"
     )
 
-    rebuild_terms(conn, "public", dirs={"gone/dir"})
+    store_terms(conn, "public", [], dirs={"gone/dir"})
 
     assert conn.execute(
         "SELECT count(*) FROM dir_term WHERE dir = 'gone/dir'"

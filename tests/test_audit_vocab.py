@@ -2,7 +2,7 @@
 
 流水页要把 ``action`` 翻成中文名、按分组筛。源码里新加一个 ``audit.record(..., action="xxx")``
 却忘了进词表，页面上就会冒出一个原名（归「其他」）——不报错，但管理员看不懂。
-这里按语法树扫 ``src/canon`` 下每个 .py 里对审计 ``record`` 的调用，逐个对词表。
+这里按语法树扫 ``src/canon`` 下每个 .py 里对审计 ``record`` / ``record_done`` 的调用，逐个对词表。
 写法参照 ``tests/test_refusals.py`` 里对拒绝码的同类测试：用 ast 而不是正则，
 多行调用、注释、docstring 里的示例都不会误伤；``usage.record`` 是另一个东西，也不会被当成审计。
 """
@@ -22,6 +22,9 @@ _SRC = Path(__file__).resolve().parents[1] / "src" / "canon"
 #: ``audit.record(conn, actor, kind, ...)`` 这种变量写法，测试会失败并指到这里——补一行，
 #: 并在注释里写清 ``kind`` 从哪来、可能是哪几个值。
 NON_LITERAL_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {}
+
+#: 写审计的函数，参数的位置都一样
+_RECORDERS = ("record", "record_done")
 
 #: 扫到的字面量比这少，说明扫描器悄悄失效了（现状近 60 处）
 _MIN_LITERAL_CALLS = 40
@@ -46,7 +49,7 @@ def _audit_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
     """这个文件里「审计模块」与「审计 record 函数」各绑定成了什么名字。
 
     ``from canon.core import audit [as a]`` / ``import canon.core.audit as a`` → 模块名；
-    ``from canon.core.audit import record [as r]`` → 函数名。函数里的局部 import（cli.py 就有）也算，
+    ``from canon.core.audit import record [as r]`` → 函数名（``record_done`` 同样）。函数里的局部 import（cli.py 就有）也算，
     所以用整棵树 walk 而不只看模块顶层。
     """
     modules: set[str] = set()
@@ -58,7 +61,7 @@ def _audit_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
                 bound = alias.asname or alias.name
                 if alias.name == "audit" and mod.split(".")[-1] in ("", "core"):
                     modules.add(bound)
-                elif alias.name == "record" and mod.split(".")[-1] == "audit":
+                elif alias.name in _RECORDERS and mod.split(".")[-1] == "audit":
                     funcs.add(bound)
         elif isinstance(node, ast.Import):
             for alias in node.names:
@@ -76,12 +79,12 @@ def _action_arg(call: ast.Call) -> ast.AST | None:
 
 
 def _scan(tree: ast.Module) -> list[tuple[str | None, int, str]]:
-    """``(action 字面量 | None, 行号, action 实参的源码文本)``——每个审计 record 调用一条。
+    """``(action 字面量 | None, 行号, action 实参的源码文本)``——每处写审计的调用一条。
 
     不是字面量的（变量、f-string、表达式）字面量位置给 None，调用方去对白名单。
     """
     modules, funcs = _audit_bindings(tree)
-    callee_names = {f"{m}.record" for m in modules} | funcs | {"canon.core.audit.record"}
+    callee_names = {f"{m}.{fn}" for m in {*modules, "canon.core.audit"} for fn in _RECORDERS} | funcs
     found: list[tuple[str | None, int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and _dotted(node.func) in callee_names:
@@ -157,6 +160,7 @@ def f(conn, actor, kind):
     record(conn, actor, "bogus_direct")
     rec(conn, "a", action="bogus_direct_alias")
     z.record(conn, actor, "bogus_import_as")
+    audit.record_done(conn, actor, "bogus_done")
     audit.record(conn, actor, kind)                  # 变量：拿不到字面量
     audit.record(conn, actor, action=f"x_{kind}")    # f-string：同上
     usage.record(conn, "bogus_usage_is_not_audit")   # 使用日志的 record，不是审计
@@ -166,7 +170,7 @@ def f(conn, actor, kind):
     literals = {lit for lit, _, _ in found if lit is not None}
     assert literals == {
         "bogus_keyword", "bogus_positional", "bogus_multiline", "bogus_alias",
-        "bogus_direct", "bogus_direct_alias", "bogus_import_as",
+        "bogus_direct", "bogus_direct_alias", "bogus_import_as", "bogus_done",
     }
     non_literal = sorted(text for lit, _, text in found if lit is None)
     assert non_literal == ["f'x_{kind}'", "kind"]

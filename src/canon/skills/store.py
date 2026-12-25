@@ -18,12 +18,14 @@ import datetime
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from canon.core import audit
+from canon.core.audit import BOOKKEEPING_WAIT_MS as BOOKKEEPING_WAIT_MS
 from canon.core.audit import CST
+from canon.core.audit import best_effort as best_effort  # 技能区的几处都从这里取用
 from canon.core.db import rebuild_transaction
 from canon.identity import access
 from canon.identity.access import Viewer
@@ -51,27 +53,6 @@ NOT_FOUND_TEXT = "不存在，或不在你的可见范围内"
 
 #: 这些状态的版本算「活着」：名字不能释放
 _ALIVE = (PENDING, LISTED, REJECTED, WITHDRAWN, YANKED)
-
-
-#: 顺手记账（下载记录、报上来的已装版本）愿意等写锁的毫秒数：重建索引 / 写回占着锁时别让读请求干等默认的 5 秒
-BOOKKEEPING_WAIT_MS = 200
-
-
-def best_effort(conn: sqlite3.Connection, fn: Callable[[], None], *, wait_ms: int = BOOKKEEPING_WAIT_MS) -> bool:
-    """在一个事务里跑 ``fn``（顺手记账），写锁被占着、等了 ``wait_ms`` 毫秒还写不进去就放弃，返回是否记上了。
-
-    等锁时间只在这一次里收短，``finally`` 里**还原**成原来的值——同一条连接上后面的写（比如 MCP 的 ``mcp_tool`` 审计）
-    不能因此只肯等 200 毫秒。"""
-    previous = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-    try:
-        conn.execute(f"PRAGMA busy_timeout = {int(wait_ms)}")
-        with rebuild_transaction(conn):
-            fn()
-    except sqlite3.OperationalError:
-        return False
-    finally:
-        conn.execute(f"PRAGMA busy_timeout = {int(previous)}")
-    return True
 
 
 # ── 错误 ─────────────────────────────────────────────────────────────────

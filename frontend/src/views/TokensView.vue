@@ -18,6 +18,7 @@ import AsyncBlock from '../components/AsyncBlock.vue'
 import EmptyState from '../components/EmptyState.vue'
 import { ApiError, api } from '../api'
 import { isWriter } from '../lib/access'
+import { copyText } from '../lib/clipboard'
 import { useAsync } from '../lib/useAsync'
 import { useSession } from '../stores/session'
 import { useToast } from '../stores/toast'
@@ -111,12 +112,8 @@ async function revoke(hash: string, label: string) {
 }
 
 async function copy(text: string, what: string) {
-  try {
-    await navigator.clipboard.writeText(text)
-    toast.push(`${what}已复制到剪贴板`)
-  } catch {
-    toast.push('浏览器不让复制，手动选中吧', 'warn')
-  }
+  if (await copyText(text)) toast.push(`${what}已复制到剪贴板`)
+  else toast.push('浏览器不让复制，手动选中吧', 'warn')
 }
 
 function when(iso: string | null) {

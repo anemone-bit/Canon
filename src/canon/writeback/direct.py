@@ -305,17 +305,20 @@ def write(
         if landed.ok:
             from canon.writeback import contributions
 
-            fixed = contributions.mark_fixed(
+            status, problem = contributions.settle(
                 conn,
-                todo.id,
+                contributions.mark_fixed,
+                todo,
                 fixer=viewer.user_id,
                 commit=landed.commit,
-                note=subject,
+                note=subject[: contributions.DESCRIPTION_MAX],  # 已经落库了，不能因为备注太长收不了尾
                 files=[f.path for f in landed.files],
                 touched_target=any(f.basename == todo.target_basename for f in landed.files),
                 now=now,
             )
-            out["todo"] = {"id": todo.id, "status": fixed.status}
+            out["todo"] = {"id": todo.id, "status": status}
+            if problem:
+                out["note"] = "；".join(filter(None, (out.get("note"), problem)))
         else:
             out["todo"] = {"id": todo.id, "status": "todo"}
     return out

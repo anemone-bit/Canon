@@ -319,6 +319,29 @@ def test_paths_that_can_never_be_written_are_refused(kb, path, word):
     assert landed.code == "rejected" and word in landed.errors[0]["message"]
 
 
+def test_a_place_gitignore_excludes_is_refused_before_anything_is_written(kb):
+    """git add 会拒收被忽略的文件：动手之前就说清楚，不能写完了才发现提交不进去。"""
+    commit_file(kb.repo, ".gitignore", "program/build/\n", "忽略构建产物", push=True)
+    head = head_sha(kb.repo)
+    path = "program/build/crm-Out.md"
+    landed = _land(kb, Change("create", path, content=API_FM + "# x\n"), viewer=ADMIN_RW, attribution=ADMIN_ATTR)
+    assert (landed.ok, landed.code) == (False, "rejected")
+    assert ".gitignore" in str(landed.errors)
+    _unchanged(kb, head, {})
+    assert not (kb.repo / path).exists()
+
+
+def test_a_document_can_still_be_moved_to_a_place_gitignore_excludes(kb):
+    """git 只在新增文件时看 .gitignore：已经在库里的搬过去照样归它管，之后也照样能改。"""
+    commit_file(kb.repo, ".gitignore", "program/build/\n", "忽略构建产物", push=True)
+    path = "program/build/crm-Customer.md"
+    moved = _land(kb, Change("move", API, new_path=path), viewer=ADMIN_RW, attribution=ADMIN_ATTR)
+    assert moved.ok and moved.pushed, moved
+    text = (kb.repo / path).read_text(encoding="utf-8")
+    edited = _land(kb, Change("edit", path, content=text + "\n补一句。\n"), viewer=ADMIN_RW, attribution=ADMIN_ATTR)
+    assert edited.ok and edited.pushed, edited
+
+
 def test_a_read_only_admin_writes_nothing(kb):
     ro_admin = viewer_for("boss", ["admin"])
     landed = _land(kb, _edit_api(kb), viewer=ro_admin, attribution=ADMIN_ATTR)

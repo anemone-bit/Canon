@@ -12,10 +12,13 @@ catch-all 必须最后注册，而且**绝不能吃 /api**——脚本拿到一�
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import re
 from pathlib import Path, PurePath
 
 from fastapi import APIRouter, FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 DIST_DIR = Path(__file__).with_name("static") / "dist"
@@ -59,6 +62,31 @@ class HashedStatic(StaticFiles):
         return response
 
 
+def shell_csp(html: str) -> str:
+    """页面的内容策略：脚本只认自己站上的文件，外加页面里那段定外观的内联脚本（按哈希放行）。
+
+    渲染 Markdown 的地方都各自转义过；这一层是兜底——哪处漏了，注入的脚本也跑不起来。
+    样式放行内联：mermaid 与 Vue 的 ``:style`` 要用。图片放行站外的：文档里可以贴外链图。
+    """
+    inline = re.findall(r"<script>(.*?)</script>", html.replace("\r\n", "\n"), re.S)
+    hashes = "".join(
+        f" 'sha256-{base64.b64encode(hashlib.sha256(s.encode()).digest()).decode()}'" for s in inline
+    )
+    return "; ".join(
+        (
+            "default-src 'self'",
+            f"script-src 'self'{hashes}",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob: http: https:",
+            "font-src 'self' data:",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+            "frame-ancestors 'self'",
+        )
+    )
+
+
 def mount_spa(app: FastAPI) -> None:
     router = APIRouter(include_in_schema=False)
 
@@ -70,7 +98,8 @@ def mount_spa(app: FastAPI) -> None:
         if not INDEX.is_file():
             return HTMLResponse(NOT_BUILT, status_code=503)
         # no-store：index.html 里嵌着带 hash 的资源名，缓存住它等于卡在旧版本。
-        return FileResponse(INDEX, headers={"Cache-Control": "no-store"})
+        html = INDEX.read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "Content-Security-Policy": shell_csp(html)})
 
     # dist/ 就在 static/ 里，已经由 /static 那个挂载点服务，不必再挂一次。
     app.include_router(router)

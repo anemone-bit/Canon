@@ -55,6 +55,7 @@ def test_paging_and_page_size_do_not_change_the_order(conn, tmp_path):
     assert sum((names(be.search("付款", limit=4, offset=o)) for o in range(0, 20, 4)), []) == full
     assert names(be.search("付款", limit=7)) == full[:7]
     assert be.search("付款", limit=4, offset=8).synonym_count == 5          # 总数，不随页变
+    assert {be.search("付款", limit=n, offset=o).total for n, o in ((4, 0), (4, 8), (50, 0))} == {19}
 
 
 def test_few_originals_let_synonym_hits_move_up(conn, tmp_path):
@@ -213,12 +214,12 @@ def test_loose_boundaries_apply_only_to_strings_without_han():
     assert make_context_snippet("# A\n\n别的\n\n# B\n\nxKYC认证y\n", [], loose=["kyc认证"]).startswith("B:")
 
 
-def test_loose_ignores_case_and_strict_does_not():
+def test_loose_and_strict_both_ignore_case():
     for word in ("Deposit", "DEPOSIT", "dEpOsIt"):
         body = f"# A\n\n别的\n\n# B\n\n{word} 规则\n"
         assert make_context_snippet(body, [], loose=["deposit"]).startswith("B:")
         assert make_context_snippet(body, [], loose=["DEPOSIT"]).startswith("B:")
-        assert make_context_snippet(body, ["deposit"]) == make_snippet(body, ["deposit"])      # 字面词仍区分大小写
+        assert make_context_snippet(body, ["deposit"]).startswith("B:")
 
 
 def test_loose_positions_survive_characters_whose_lowercase_is_longer():
@@ -230,10 +231,11 @@ def test_loose_positions_survive_characters_whose_lowercase_is_longer():
     assert make_context_snippet("# A\n\nſib 别的\n\n# B\n\nib 规则\n", [], loose=["ib"]).startswith("B:")
 
 
-def test_strict_terms_keep_todays_behaviour():
-    body = "# A\n\n开头\n\n# B\n\nDeposit 说明\n"
-    assert make_context_snippet(body, ["deposit"]) == make_snippet(body, ["deposit"])      # 仍区分大小写：定位不到，退回开头
-    assert make_context_snippet(body, ["Deposit"]).startswith("B:")                         # 大小写对上才定位得到
+def test_strict_terms_prefer_the_spelling_typed():
+    body = "# A\n\n开头 available\n\n# B\n\nAI 说明\n\n# C\n\nDeposit 说明\n"
+    assert make_context_snippet(body, ["AI"]).startswith("B:")                              # 写法对得上就按写法找，不落在别的词里
+    assert make_context_snippet(body, ["deposit"]).startswith("C:")                         # 对不上再不分大小写找
+    assert make_context_snippet(body, ["DEPOSI"]) == make_snippet(body, [])                 # 那样找时不认半个词
 
 
 def test_terms_carry_whole_cjk_terms_and_latin_tokens(conn, tmp_path):

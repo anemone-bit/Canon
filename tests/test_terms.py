@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from canon.parse.terms import load_stopwords, rebuild_terms
+from synonym_helpers import doc, make_kb, reindex
+
+from canon.indexing.passes import count_terms, store_terms
+from canon.parse.terms import load_stopwords
 
 
 def test_stopwords_cover_the_obvious_noise():
@@ -11,10 +14,8 @@ def test_stopwords_cover_the_obvious_noise():
         assert w in words
 
 
-def test_rebuild_terms_aggregates_per_dir(indexed_mini):
+def test_terms_are_counted_per_directory(indexed_mini):
     conn, _ = indexed_mini
-    n = rebuild_terms(conn, "public")
-    assert n > 0
     rows = conn.execute(
         "SELECT dir, zone, visibility, term, n, docs FROM dir_term "
         "WHERE dir = 'llm/services' ORDER BY n DESC"
@@ -25,50 +26,36 @@ def test_rebuild_terms_aggregates_per_dir(indexed_mini):
     assert all(r["n"] >= r["docs"] for r in rows), "总频次不可能小于出现文档数"
 
 
-def test_rebuild_terms_drops_stopwords_and_single_chars(indexed_mini):
+def test_terms_drop_stopwords_and_single_chars(indexed_mini):
     conn, _ = indexed_mini
-    rebuild_terms(conn, "public")
     terms = {r["term"] for r in conn.execute("SELECT term FROM dir_term")}
-    assert "的" not in terms
+    assert terms and "的" not in terms
     assert not any(len(t) == 1 for t in terms), "单字不进词云"
     assert not any(t.isdigit() for t in terms), "纯数字不进词云"
 
 
-def test_rebuild_terms_is_idempotent(indexed_mini):
-    conn, _ = indexed_mini
-    first = rebuild_terms(conn, "public")
-    assert first > 0
-    assert rebuild_terms(conn, "public") == first
-    assert conn.execute("SELECT count(*) FROM dir_term").fetchone()[0] == first
+def test_storing_the_same_terms_again_replaces_them(conn):
+    rows = count_terms([("llm", "llm", "订单 支付"), ("guide", "guide", "订单")])
+    for _ in range(2):
+        store_terms(conn, "public", rows, dirs=None)
+        assert conn.execute("SELECT count(*) FROM dir_term").fetchone()[0] == 3
 
 
-def test_top_n_cap_per_dir(indexed_mini):
-    conn, _ = indexed_mini
-    rebuild_terms(conn, "public", top_n=3)
-    rows = conn.execute(
-        "SELECT dir, count(*) AS n FROM dir_term GROUP BY dir"
-    ).fetchall()
-    assert rows and all(r["n"] <= 3 for r in rows)
+def test_top_n_cap_per_dir():
+    rows = count_terms([("a", "a", "订单 订单 支付 退款 对账"), ("b", "b", "订单")], top_n=3)
+    assert [r[0] for r in rows] == ["a", "a", "a", "b"]
+    assert rows[0] == ("a", "a", "订单", 2, 1), "留下的是出现最多的"
 
 
-def test_rebuild_terms_merges_case_variants(conn):
-    """同一个词的不同大小写写法要按 casefold 归并成一行，不能各占一行。
+def test_terms_merge_case_variants():
+    """同一个词的不同大小写写法归并成一行；展示用的是出现次数最多的那种写法，出现在几篇里也只算一次。"""
+    assert count_terms([("llm/services", "llm", "CRM CRM crm")]) == [("llm/services", "llm", "CRM", 3, 1)]
 
-    展示用的 term 取该目录内出现次数最多的原始书写形式（CRM 出现 2 次，
-    crm 出现 1 次，所以合并后的展示形式应该是 CRM）。
-    """
-    conn.execute(
-        "INSERT INTO doc (id, path, basename, title, zone, dir, body, visibility) "
-        "VALUES (1, 'a.md', 'a', 'A', 'llm', 'llm/services', '', 'public')"
-    )
-    conn.execute("INSERT INTO doc_fts (rowid, title, body) VALUES (1, '', 'CRM CRM crm')")
 
-    rebuild_terms(conn, "public")
-
-    rows = conn.execute(
-        "SELECT term, n, docs FROM dir_term WHERE dir = 'llm/services'"
-    ).fetchall()
-    assert len(rows) == 1, "CRM/crm 应当归并成一行，不是两行"
-    assert rows[0]["term"] == "CRM", "展示形式应取目录内出现最多的原始书写"
-    assert rows[0]["n"] == 3
-    assert rows[0]["docs"] == 1
+def test_terms_drop_percentages_and_escaped_urls(conn, tmp_path):
+    """「50%」和网址里转义过的中文（``%E6%8E%A5``）搜得到，但不是主题词。"""
+    reindex(conn, make_kb(tmp_path, {"a.md": doc(
+        "占比", "库存占比 50%，见 [说明](https://example.com/%E6%8E%A5%E5%8F%A3)。")}))
+    terms = {r["term"] for r in conn.execute("SELECT term FROM dir_term")}
+    assert "库存" in terms and "example" in terms
+    assert not [t for t in terms if "%" in t]

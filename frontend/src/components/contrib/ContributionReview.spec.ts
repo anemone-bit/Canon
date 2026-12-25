@@ -3,7 +3,8 @@ import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { RouterView, createMemoryHistory, createRouter } from 'vue-router'
+import type { Router } from 'vue-router'
 
 import type { ContributionDetail } from '../../types'
 
@@ -17,7 +18,11 @@ vi.mock('../../api', async () => {
   return { ...actual, api: { ...actual.api, contribution, contributionAct, docRaw, session } }
 })
 
-import { ApiError } from '../../api'
+import { ApiError, Unauthorized } from '../../api'
+import { findDraft, saveDraft } from '../../lib/draft'
+import { handleUnauthorized } from '../../lib/unauthorized'
+import { useNav } from '../../stores/nav'
+import { useSession } from '../../stores/session'
 import { useToast } from '../../stores/toast'
 import ContributionReview from './ContributionReview.vue'
 
@@ -97,22 +102,26 @@ const CLAIMED = (): Partial<ContributionDetail> => ({
   draft_base_version: null,
 })
 
-let wrapper: VueWrapper | null = null
+let host: VueWrapper | null = null
+let router: Router
+const refreshNav = vi.fn()
 
+/** 和真页面一样套在 RouterView 里：换一条走的是换地址，离开前的确认也才接得上。 */
 async function mountReview() {
-  const router = createRouter({
+  router = createRouter({
     history: createMemoryHistory(),
     routes: [
       { path: '/', component: Blank },
+      { path: '/login', name: 'login', component: Blank },
       { path: '/doc/:basename(.*)', component: Blank },
-      { path: '/review/c/:id', component: Blank },
+      { path: '/review/c/:id', component: ContributionReview, props: (r) => ({ id: Number(r.params.id) }) },
     ],
   })
-  await router.push('/')
+  await router.push('/review/c/57')
   await router.isReady()
-  wrapper = mount(ContributionReview, { props: { id: 57 }, global: { plugins: [router] }, attachTo: document.body })
+  host = mount(RouterView, { global: { plugins: [router] }, attachTo: document.body })
   await flushPromises()
-  return wrapper
+  return host.findComponent(ContributionReview) as unknown as VueWrapper
 }
 
 const labels = (w: VueWrapper) => w.findAll('.acts .btns button').map((b) => b.text())
@@ -127,11 +136,13 @@ beforeEach(() => {
   contributionAct.mockReset().mockResolvedValue(detail({ commit_sha: 'olderolder123456' }))
   docRaw.mockReset().mockResolvedValue(RAW)
   session.mockReset().mockResolvedValue(null)
+  refreshNav.mockReset().mockResolvedValue(undefined)
+  useNav().refresh = refreshNav
 })
 
 afterEach(() => {
-  wrapper?.unmount()
-  wrapper = null
+  host?.unmount()
+  host = null
 })
 
 describe('审核台 · 一条贡献', () => {
@@ -439,5 +450,326 @@ describe('审核台 · 机器人代提的贡献（Lark 机器人设计）', () =
     expect(w.find('.chead .reporter').exists()).toBe(false)
     expect(w.text()).not.toContain('报告人')
     expect(w.text()).not.toContain('机器人')
+  })
+})
+
+describe('审核台 · 上一条还没返回就去看下一条', () => {
+  /** 57、58 两条；动作的返回由用例自己放 */
+  function hold() {
+    contribution.mockImplementation(async (id: number) => detail({ id, target_basename: id === 57 ? 'crm-Foo' : 'crm-Bar' }))
+    let settle!: { ok: (v?: unknown) => void; fail: (e: unknown) => void }
+    contributionAct.mockImplementationOnce(
+      () => new Promise((resolve, reject) => (settle = { ok: (v) => resolve(v ?? {}), fail: reject })),
+    )
+    return { ok: (v?: unknown) => settle.ok(v), fail: (e: unknown) => settle.fail(e) }
+  }
+
+  it('上一条成功：提示与列表照旧，下一条刚写的备注、开着的编辑器、焦点都不动', async () => {
+    const first = hold()
+    const w = await mountReview()
+    await button(w, '采纳并落库').trigger('click')
+    await router.push('/review/c/58')
+    await flushPromises()
+    await button(w, '编辑后采纳').trigger('click')
+    await editor(w).setValue('我给第二条改的全文')
+    await noteBox(w).setValue('我给第二条写的备注')
+    ;(noteBox(w).element as HTMLTextAreaElement).focus()
+    const before = contribution.mock.calls.length
+
+    first.ok()
+    await flushPromises()
+    expect(useToast().items.map((t) => t.text)).toEqual(['已采纳并落库'])
+    expect(w.emitted('changed')).toHaveLength(1)
+    expect((noteBox(w).element as HTMLTextAreaElement).value).toBe('我给第二条写的备注')
+    expect((editor(w).element as HTMLTextAreaElement).value).toBe('我给第二条改的全文')
+    expect(document.activeElement).toBe(noteBox(w).element)
+    expect(contribution).toHaveBeenCalledTimes(before)
+  })
+
+  it('上一条失败：原因用提示说清是哪一条，不画在下一条下面，也不给下一条「重试」', async () => {
+    const first = hold()
+    const w = await mountReview()
+    await noteBox(w).setValue('库里是对的')
+    await button(w, '驳回').trigger('click')
+    await router.push('/review/c/58')
+    await flushPromises()
+    await noteBox(w).setValue('第二条的备注')
+    first.fail(new ApiError(409, '另一位审核人正在采纳这条贡献，刷新后再看', {}))
+    await flushPromises()
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+    expect((noteBox(w).element as HTMLTextAreaElement).value).toBe('第二条的备注')
+    expect(useToast().items.map((t) => [t.text, t.tone, t.sticky])).toEqual([
+      ['贡献 #57：另一位审核人正在采纳这条贡献，刷新后再看', 'bad', true],
+    ])
+  })
+
+  it('上一条还在路上，下一条照样能审', async () => {
+    const first = hold()
+    const w = await mountReview()
+    await button(w, '采纳并落库').trigger('click')
+    expect(button(w, '转入待修复').attributes('disabled')).toBeDefined()
+    await router.push('/review/c/58')
+    await flushPromises()
+    expect(button(w, '转入待修复').attributes('disabled')).toBeUndefined()
+    await button(w, '转入待修复').trigger('click')
+    await flushPromises()
+    expect(contributionAct).toHaveBeenLastCalledWith(58, 'todo', {})
+    first.ok()
+  })
+
+  it('下一条还没载入时不摆着上一条：免得把动作按到上一条头上', async () => {
+    hold()
+    const w = await mountReview()
+    contribution.mockReturnValueOnce(new Promise(() => {}))
+    await router.push('/review/c/58')
+    await flushPromises()
+    expect(w.text()).not.toContain('贡献 #57')
+    expect(w.find('.acts').exists()).toBe(false)
+  })
+
+  it('原文晚到：不把上一条的编辑器开在下一条里；取消了也不再弹出来', async () => {
+    contribution.mockImplementation(async (id: number) => detail({ ...CLAIMED(), id }))
+    let give!: (v: unknown) => void
+    docRaw.mockImplementation(() => new Promise((resolve) => (give = resolve)))
+    const w = await mountReview()
+    await button(w, '我来改').trigger('click')
+    await router.push('/review/c/58')
+    await flushPromises()
+    give(RAW)
+    await flushPromises()
+    expect(w.find('.editbox').exists()).toBe(false)
+
+    await button(w, '我来改').trigger('click')
+    await button(w, '取消编辑').trigger('click')
+    give(RAW)
+    await flushPromises()
+    expect(w.find('.editbox').exists()).toBe(false)
+  })
+})
+
+describe('审核台 · 库里真的变了，侧栏的清单跟着重取', () => {
+  it('采纳、修复之后重取；驳回、转入待修复没动到库，不取', async () => {
+    const w = await mountReview()
+    await noteBox(w).setValue('库里是对的')
+    await button(w, '驳回').trigger('click')
+    await flushPromises()
+    expect(refreshNav).not.toHaveBeenCalled()
+    await button(w, '采纳并落库').trigger('click')
+    await flushPromises()
+    expect(refreshNav).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('审核台 · 编辑器里没保存的字', () => {
+  const ME = { user_id: 'lisi', roles: ['dev'], scopes: [], is_admin: false, can_write_any: true, index: { commit_sha: null } }
+  const text = (w: VueWrapper) => (editor(w).element as HTMLTextAreaElement).value
+  const kept = (w: VueWrapper) => (w.get('.previous textarea').element as HTMLTextAreaElement).value
+  const asking = (w: VueWrapper) => w.find('dialog form')
+
+  beforeEach(() => {
+    sessionStorage.clear()
+    useSession().session = ME as never
+    session.mockResolvedValue(ME)
+    contribution.mockImplementation(async (id: number) => detail({ ...CLAIMED(), id }))
+    HTMLDialogElement.prototype.showModal = function () { this.open = true }
+    HTMLDialogElement.prototype.close = function () { this.open = false }
+  })
+
+  async function openEditor(content?: string) {
+    const w = await mountReview()
+    await button(w, '我来改').trigger('click')
+    await flushPromises()
+    if (content !== undefined) await editor(w).setValue(content)
+    return w
+  }
+  async function go(path: string) {
+    void router.push(path)
+    await flushPromises()
+  }
+  const back = () => host!.findComponent(ContributionReview) as unknown as VueWrapper
+
+  it('打开了没改：换一条不拦；改过：先问，选留下字都在', async () => {
+    let w = await openEditor()
+    await go('/review/c/58')
+    expect(router.currentRoute.value.path).toBe('/review/c/58')
+    host!.unmount()
+
+    w = await openEditor('修到一半')
+    await go('/review/c/58')
+    expect(asking(w).text()).toContain('改动还没保存')
+    await button(w, '留下').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/review/c/57')
+    expect(text(w)).toBe('修到一半')
+  })
+
+  it('选离开再回来：能恢复，还是按打开时的版本交；落库之后底稿就没了', async () => {
+    let w = await openEditor('修到一半')
+    await noteBox(w).setValue('改了口径')
+    await go('/')
+    await button(w, '离开').trigger('click')
+    await flushPromises()
+    await go('/review/c/58')
+    expect(back().find('.draftoffer').exists()).toBe(false)
+    await go('/review/c/57')
+    w = back()
+    expect(w.get('.draftoffer').text()).toContain('上次没保存的改动还在')
+    expect(w.find('.editbox').exists()).toBe(false)
+
+    await button(w, '恢复').trigger('click')
+    expect(text(w)).toBe('修到一半')
+    await button(w, '修复并落库').trigger('click')
+    await flushPromises()
+    expect(contributionAct).toHaveBeenCalledWith(57, 'fix', { content: '修到一半', base_version: RAW.version, note: '改了口径' })
+    expect(w.find('.draftoffer').exists()).toBe(false)
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('没理会那一句、直接又打开编辑器：上次的那份放在旁边，不丢', async () => {
+    saveDraft('lisi', { what: 'contribution:57', base: 'v0', content: '上次改的', previous: null, extra: { mode: 'fix', note: '' } })
+    const w = await openEditor()
+    expect(w.find('.draftoffer').exists()).toBe(false)
+    expect(text(w)).toBe(RAW.raw)
+    expect(kept(w)).toBe('上次改的')
+  })
+
+  it('回来时这条已经不归我改了：字还给看，只读', async () => {
+    saveDraft('lisi', { what: 'contribution:57', base: 'v0', content: '上次改的', previous: null, extra: { mode: 'fix', note: '' } })
+    contribution.mockResolvedValue(detail({ status: 'landed', actions: [] }))
+    const w = await mountReview()
+    await button(w, '恢复').trigger('click')
+    expect(w.find('.editbox').exists()).toBe(false)
+    expect(kept(w)).toBe('上次改的')
+  })
+
+  it('取消编辑：没改过直接收；改过先问，确定了连底稿一起丢', async () => {
+    const w = await openEditor()
+    await button(w, '取消编辑').trigger('click')
+    expect(w.find('.editbox').exists()).toBe(false)
+
+    await button(w, '我来改').trigger('click')
+    await flushPromises()
+    await editor(w).setValue('修到一半')
+    await button(w, '取消编辑').trigger('click')
+    expect(asking(w).text()).toContain('丢掉')
+    await button(w, '接着改').trigger('click')
+    await flushPromises()
+    expect(text(w)).toBe('修到一半')
+
+    await button(w, '取消编辑').trigger('click')
+    await button(w, '丢掉').trigger('click')
+    await flushPromises()
+    expect(w.find('.editbox').exists()).toBe(false)
+    await go('/')
+    expect(router.currentRoute.value.path).toBe('/')
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('交上去才发现别人已经处理了：编辑器收起，写的字只读留着', async () => {
+    const w = await openEditor('修好了')
+    contribution.mockResolvedValue(detail({ status: 'rejected', actions: [] }))
+    contributionAct.mockRejectedValue(new ApiError(409, '这条已经关了', { reason: '这条已经关了' }))
+    await button(w, '修复并落库').trigger('click')
+    await flushPromises()
+    expect(w.find('.editbox').exists()).toBe(false)
+    expect(kept(w)).toBe('修好了')
+  })
+
+  it('交上去还没返回就换一条：不问；成了清掉底稿，没成留着', async () => {
+    let settle!: { ok: () => void; fail: (e: unknown) => void }
+    contributionAct.mockImplementation(() => new Promise((resolve, reject) => (settle = { ok: () => resolve({}), fail: reject })))
+    const w = await openEditor('修好了')
+    await button(w, '修复并落库').trigger('click')
+    await go('/review/c/58')
+    expect(asking(w).exists()).toBe(false)
+    expect(findDraft('lisi', 'contribution:57')?.content).toBe('修好了')
+    settle.fail(new ApiError(503, '写锁忙'))
+    await flushPromises()
+    await go('/review/c/57')
+    await button(w, '恢复').trigger('click')
+    expect(text(w)).toBe('修好了')
+
+    await button(w, '修复并落库').trigger('click')
+    await go('/review/c/58')
+    settle.ok()
+    await flushPromises()
+    expect(findDraft('lisi', 'contribution:57')).toBeNull()
+  })
+
+  it('交的时候登录过期：不拦，底稿留着', async () => {
+    const w = await openEditor('修好了')
+    contributionAct.mockImplementation(async () => {
+      handleUnauthorized(router, () => useSession().clear())
+      throw new Unauthorized()
+    })
+    await button(w, '修复并落库').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/login')
+    expect(findDraft('lisi', 'contribution:57')?.content).toBe('修好了')
+  })
+
+  it('载入最新版之后还没对照完就走：回来两份都在', async () => {
+    const w = await openEditor('我改到一半的稿子')
+    contributionAct.mockRejectedValue(new ApiError(409, STALE_EDIT, { reason: STALE_EDIT, code: 'conflict' }))
+    await button(w, '修复并落库').trigger('click')
+    await flushPromises()
+    docRaw.mockResolvedValue({ ...RAW, version: 'v2', raw: '别人改过的\n' })
+    await button(w, '载入最新版').trigger('click')
+    await flushPromises()
+    await editor(w).setValue('别人改过的\n并回来一段')
+    await go('/')
+    await button(w, '离开').trigger('click')
+    await flushPromises()
+    await go('/review/c/57')
+    const again = back()
+    await button(again, '恢复').trigger('click')
+    expect(text(again)).toBe('别人改过的\n并回来一段')
+    expect(kept(again)).toBe('我改到一半的稿子')
+  })
+
+  describe('旁边已经留着一份，又要再留一份：两份都在，新的在前', () => {
+    const BOTH = /^并到一半\n[^]*\n第一次写的$/
+    const twice = () =>
+      saveDraft('lisi', { what: 'contribution:57', base: RAW.version, content: '并到一半', previous: '第一次写的', extra: { note: '' } })
+
+    it('没理会「恢复」就打开编辑器', async () => {
+      twice()
+      expect(kept(await openEditor())).toMatch(BOTH)
+    })
+
+    it('回来时已经不归我改了', async () => {
+      twice()
+      contribution.mockResolvedValue(detail({ status: 'landed', actions: [] }))
+      const w = await mountReview()
+      await button(w, '恢复').trigger('click')
+      expect(kept(w)).toMatch(BOTH)
+    })
+
+    it('交上去才发现别人已经处理了', async () => {
+      twice()
+      const w = await mountReview()
+      await button(w, '恢复').trigger('click')
+      contribution.mockResolvedValue(detail({ status: 'rejected', actions: [] }))
+      contributionAct.mockRejectedValue(new ApiError(409, '这条已经关了', { reason: '这条已经关了' }))
+      await button(w, '修复并落库').trigger('click')
+      await flushPromises()
+      expect(kept(w)).toMatch(BOTH)
+    })
+
+    it('又撞上一次版本冲突，载入最新版；换上来的没动过，再载入也不添进去', async () => {
+      twice()
+      const w = await mountReview()
+      await button(w, '恢复').trigger('click')
+      contributionAct.mockRejectedValue(new ApiError(409, STALE_EDIT, { reason: STALE_EDIT, code: 'conflict' }))
+      for (const version of ['v2', 'v3']) {
+        await button(w, '修复并落库').trigger('click')
+        await flushPromises()
+        docRaw.mockResolvedValue({ ...RAW, version, raw: `${version} 的正文\n` })
+        await button(w, '载入最新版').trigger('click')
+        await flushPromises()
+        expect(text(w)).toBe(`${version} 的正文\n`)
+        expect(kept(w)).toMatch(BOTH)
+      }
+    })
   })
 })

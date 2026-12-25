@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from conftest import git
+from canon.core.db import connect, get_meta, init_schema
 from canon.indexing.indexer import Indexer, parse_doc
 
 
@@ -97,7 +98,7 @@ def test_full_rebuild_is_idempotent(conn, mini_kb):
     assert conn.execute("SELECT count(*) FROM doc").fetchone()[0] == 9
 
 
-def test_full_rebuild_keeps_old_index_when_parsing_blows_up(conn, mini_kb, monkeypatch):
+def test_full_rebuild_keeps_old_index_when_it_blows_up_halfway(conn, mini_kb, tmp_path, monkeypatch):
     ix = Indexer(conn)
     ix.full_rebuild(mini_kb)
     before = conn.execute("SELECT count(*) FROM doc").fetchone()[0]
@@ -105,20 +106,21 @@ def test_full_rebuild_keeps_old_index_when_parsing_blows_up(conn, mini_kb, monke
     import canon.indexing.indexer as indexer_mod
 
     def boom(*a, **kw):
-        raise RuntimeError("解析炸了")
+        raise RuntimeError("落库时炸了")
 
-    monkeypatch.setattr(indexer_mod, "parse_doc", boom)
+    monkeypatch.setattr(indexer_mod, "store_links", boom)
+    (tmp_path / "别的库").mkdir()
     with pytest.raises(RuntimeError):
-        ix.full_rebuild(mini_kb)
+        ix.full_rebuild(tmp_path / "别的库")
     assert conn.execute("SELECT count(*) FROM doc").fetchone()[0] == before
 
 
-def test_iter_markdown_skips_dot_directories(tmp_path):
+def test_scan_skips_dot_directories(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "x.md").write_text("# git", encoding="utf-8")
     (tmp_path / "a.md").write_text("# a", encoding="utf-8")
     (tmp_path / "b.txt").write_text("b", encoding="utf-8")
-    found = sorted(p.name for p in Indexer.iter_markdown(tmp_path))
+    found = Indexer.scan(tmp_path).markdown
     assert found == ["a.md"]
 
 
@@ -130,7 +132,7 @@ def _symlink_or_skip(link, target, *, target_is_directory: bool) -> None:
         pytest.skip("本机无法创建符号链接（Windows 未开 Developer Mode）")
 
 
-def test_iter_markdown_skips_a_file_symlink_to_outside_the_kb(tmp_path):
+def test_scan_skips_a_file_symlink_to_outside_the_kb(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.md").write_text("# secret", encoding="utf-8")
@@ -138,11 +140,11 @@ def test_iter_markdown_skips_a_file_symlink_to_outside_the_kb(tmp_path):
     kb.mkdir()
     (kb / "a.md").write_text("# a", encoding="utf-8")
     _symlink_or_skip(kb / "linked.md", outside / "secret.md", target_is_directory=False)
-    found = sorted(p.name for p in Indexer.iter_markdown(kb))
+    found = Indexer.scan(kb).markdown
     assert found == ["a.md"]
 
 
-def test_iter_markdown_does_not_descend_into_a_symlinked_directory_at_the_top_level(tmp_path):
+def test_scan_does_not_descend_into_a_symlinked_directory_at_the_top_level(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "secret.md").write_text("# secret", encoding="utf-8")
@@ -150,17 +152,17 @@ def test_iter_markdown_does_not_descend_into_a_symlinked_directory_at_the_top_le
     kb.mkdir()
     (kb / "a.md").write_text("# a", encoding="utf-8")
     _symlink_or_skip(kb / "linkdir", outside, target_is_directory=True)
-    found = sorted(p.name for p in Indexer.iter_markdown(kb))
+    found = Indexer.scan(kb).markdown
     assert found == ["a.md"]
 
 
-def test_iter_markdown_skips_an_in_kb_alias_symlink(tmp_path):
+def test_scan_skips_an_in_kb_alias_symlink(tmp_path):
     """别名符号链接（库内指库内）一样不收——否则它绕过目录可见性硬墙。"""
     kb = tmp_path / "kb"
     (kb / "real").mkdir(parents=True)
     (kb / "real" / "doc.md").write_text("# doc", encoding="utf-8")
     _symlink_or_skip(kb / "alias.md", kb / "real" / "doc.md", target_is_directory=False)
-    found = sorted(p.relative_to(kb).as_posix() for p in Indexer.iter_markdown(kb))
+    found = Indexer.scan(kb).markdown
     assert found == ["real/doc.md"]
 
 
@@ -183,7 +185,7 @@ def test_full_rebuild_does_not_index_an_in_kb_alias_symlink(conn, mini_kb, tmp_p
     assert conn.execute("SELECT count(*) FROM doc WHERE basename = 'alias'").fetchone()[0] == 0
 
 
-def test_iter_markdown_skips_a_directory_whose_resolved_path_differs_even_without_is_symlink(
+def test_scan_skips_a_directory_whose_resolved_path_differs_even_without_is_symlink(
     tmp_path, monkeypatch
 ):
     """复审 round 2 item 2：Windows 的目录联接（junction）不一定能被 ``Path.is_symlink()``
@@ -199,11 +201,11 @@ def test_iter_markdown_skips_a_directory_whose_resolved_path_differs_even_withou
     _symlink_or_skip(kb / "linkdir", outside, target_is_directory=True)
 
     monkeypatch.setattr(Path, "is_symlink", lambda self: False)
-    found = sorted(p.name for p in Indexer.iter_markdown(kb))
+    found = Indexer.scan(kb).markdown
     assert found == ["a.md"]
 
 
-# ── incremental：changed_markdown 不经过 iter_markdown，要单独核一道 ──
+# ── incremental：changed_markdown 不经过 scan，要单独核一道 ──
 def _init_repo(repo: Path) -> None:
     git(repo, "init", "-q", "-b", "main")
     for key, value in (
@@ -218,7 +220,7 @@ def _init_repo(repo: Path) -> None:
 
 def test_incremental_does_not_index_a_symlinked_or_aliased_markdown_path(tmp_path, conn):
     """``incremental`` 从 ``changed_markdown`` 直接拿 git diff 报出来的路径，不经过
-    ``iter_markdown`` 那道闸门——必须单独核一次 ``resolved_rel``。在真 git 仓库里提交
+    ``scan`` 那道闸门——必须单独核一次 ``resolved_rel``。在真 git 仓库里提交
     mode-120000 的符号链接：一条库内别名指向 `crm-库表结构.md`，一条指向库外。两条都不能
     被收进索引；`alias.md` 在上一次提交时还是普通文件，被换成符号链接之后也要从索引里
     清掉（不能留着假装没变）。"""
@@ -274,3 +276,13 @@ def test_incremental_does_not_index_a_symlinked_or_aliased_markdown_path(tmp_pat
         ("requirements/PRD/alias.md", "requirements/PRD/outside.md"),
     ).fetchall()
     assert rows == []
+
+
+def test_a_plain_directory_does_not_keep_the_previous_commit(tmp_path, mini_kb):
+    """从 git 知识库换到普通目录：留着上一个的提交号，换回去时会以为索引已经是最新的。"""
+    conn = connect(tmp_path / "i.db")
+    init_schema(conn)
+    Indexer(conn).full_rebuild(mini_kb, commit_sha="a" * 40)
+    Indexer(conn).full_rebuild(mini_kb)
+    assert get_meta(conn, "commit_sha") is None
+    conn.close()

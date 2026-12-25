@@ -3,16 +3,22 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
 
+const push = vi.hoisted(() => vi.fn())
 // useRoute：「登录方式」对话框里的绑定链接与改用老账号要读当前路径
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }), useRoute: () => ({ fullPath: '/' }) }))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push }), useRoute: () => ({ fullPath: '/' }) }))
 
 const adminWriteback = vi.hoisted(() => vi.fn())
+const logout = vi.hoisted(() => vi.fn())
 
 vi.mock('../api', async () => {
   const actual = await vi.importActual<typeof import('../api')>('../api')
-  return { ...actual, api: { ...actual.api, adminWriteback } }
+  return { ...actual, api: { ...actual.api, adminWriteback, logout } }
 })
 
+import { ChatStore } from '../lib/chatStore'
+import { findDraft, saveDraft } from '../lib/draft'
+import { useAgent } from '../stores/agent'
+import { useNav } from '../stores/nav'
 import { useSession } from '../stores/session'
 import { useUi } from '../stores/ui'
 import SidebarFooter from './SidebarFooter.vue'
@@ -100,6 +106,31 @@ describe('「我的」底部', () => {
     const w = mount(SidebarFooter)
     expect(w.find('.me').exists()).toBe(false)
     expect(w.find('.look [role="radiogroup"]').exists()).toBe(true)
+  })
+})
+
+describe('登出', () => {
+  it('把这个人留在浏览器里的都清掉（问答历史、没保存的底稿、目录清单），再去登录页', async () => {
+    logout.mockResolvedValue(undefined)
+    useNav().docs = [{ basename: '名单', title: '名单', dir: 'secret' }] as never
+    const agent = useAgent()
+    agent.load()
+    agent.conversation!.messages.push({ role: 'user', content: '问过的事' })
+    new ChatStore('henry').save(agent.conversation!)
+    agent.drawerOpen = true
+    saveDraft('henry', { what: 'edit:名单', base: 'v1', content: '写了一半', previous: null, extra: {} })
+
+    const w = mount(SidebarFooter)
+    await w.get('button[aria-label="登出"]').trigger('click')
+    await flushPromises()
+    expect(logout).toHaveBeenCalledOnce()
+    expect(new ChatStore('henry').list()).toEqual([])
+    expect(findDraft('henry', 'edit:名单')).toBeNull()
+    expect(agent.conversation).toBeNull()
+    expect(agent.drawerOpen).toBe(false)
+    expect(useNav().docs).toEqual([])
+    expect(useSession().session).toBeNull()
+    expect(push).toHaveBeenCalledWith({ name: 'login' })
   })
 })
 

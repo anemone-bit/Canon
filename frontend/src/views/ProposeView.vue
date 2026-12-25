@@ -17,18 +17,28 @@
  * 吸顶放说明、依据、管理员选项与提交键——必填项不再被 500px 高的文本框挤到首屏以下。
  * 删除没有正文与落点，退化成单栏、整页收窄。吸顶的右栏底下让出接入球（--fab-clear）。
  * SourceEditor 是通用的全文编辑器，这里只按它的 v-model / label / required 用，不往里塞本页的东西。
+ *
+ * 没保存的正文不丢（lib/useUnsaved）：走开先问，底稿留在这个标签页里，回来问要不要恢复；定下来之前编辑器锁着，
+ * 免得新写的字盖掉它。这篇后来被人改过的，编辑器里给最新的，上次写的只读放在下面对照。
  */
-import { Plus } from 'lucide-vue-next'
-import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
+import { ExternalLink, Plus } from 'lucide-vue-next'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import type { LocationQuery } from 'vue-router'
 
+import AskDialog from '../components/AskDialog.vue'
+import DraftOffer from '../components/DraftOffer.vue'
 import GateList from '../components/GateList.vue'
+import PreviousText from '../components/PreviousText.vue'
 import SourceEditor from '../components/SourceEditor.vue'
 import ZoneTile from '../components/ZoneTile.vue'
-import { ApiError, api } from '../api'
+import { ApiError, Unauthorized, api } from '../api'
 import { isWriter } from '../lib/access'
 import { gateReportOf } from '../lib/contributions'
+import { type Draft, sameText, withOlder } from '../lib/draft'
 import { zoneLabel } from '../lib/layout'
+import { useStillHere } from '../lib/stillHere'
+import { type Editing, useUnsaved } from '../lib/useUnsaved'
 import { useNav } from '../stores/nav'
 import { useSession } from '../stores/session'
 import { useToast } from '../stores/toast'
@@ -40,18 +50,26 @@ const session = useSession()
 const toast = useToast()
 const nav = useNav()
 
-const basename = ref(String(route.query.basename ?? ''))
-const kind = ref<ProposalKind>((String(route.query.kind ?? '') || 'edit') as ProposalKind)
+const basename = ref('')
+const kind = ref<ProposalKind>('edit')
+/** 从哪个目录点进来的新建。 */
+const fromDir = ref('')
+/** 每换一篇 +1：晚到的原文、保存结果认得出自己过期了。 */
+let turn = 0
+const visit = useStillHere(() => turn)
+const loaded = ref(false)
 const zonesPayload = ref<ZonesPayload | null>(null)
 const busy = ref(false)
 const error = ref('')
 const errorEl = ref<HTMLElement | null>(null)
+const formEl = ref<HTMLFormElement | null>(null)
+const dialog = ref<InstanceType<typeof AskDialog> | null>(null)
 const gates = ref<GateResult[]>([])
 const docTitle = ref('')
 const docPath = ref('')
 const docZone = ref('')
 
-const form = reactive({
+const blank = () => ({
   target_zone: '',
   target_dir: '',
   target_filename: '',
@@ -62,9 +80,11 @@ const form = reactive({
   apply: false,
   override_gates: false,
 })
+const form = reactive(blank())
 
 const isAdmin = computed(() => !!session.session?.is_admin)
-const allowed = computed(() => isWriter(session.session))
+// 登录过期、正被送去登录页时会话是空的：表单先别收
+const allowed = computed(() => !session.session || isWriter(session.session))
 const zones = computed(() => zonesPayload.value?.zones ?? [])
 const dirsForZone = computed(() => zonesPayload.value?.zone_dirs[form.target_zone] ?? [])
 const zoneRoot = computed(() => zonesPayload.value?.zone_roots[form.target_zone] ?? '')
@@ -74,8 +94,16 @@ const needsLanding = computed(() => kind.value === 'create' || kind.value === 'm
 const needsContent = computed(() => kind.value === 'create' || kind.value === 'edit')
 /** 打开这篇时的版本：保存时带回去，中间被别人改过就会被拒绝。 */
 const baseVersion = ref('')
-/** 新建时替人起好的 frontmatter；正文还是它就说明没动过，换分区时可以跟着换。 */
-const scaffold = ref('')
+/** 没动过的正文：改一篇时是载入的原文，新建时是替人起好的 frontmatter（还是它，换分区就跟着换）。 */
+const pristine = ref('')
+/** 上次没保存的那一份：等人决定恢复还是丢掉。 */
+const offer = ref<Draft | null>(null)
+/** 恢复出来、但这篇已经被人改过的那一份：只读对照。 */
+const previous = ref<string | null>(null)
+/** 没载入、没定下来要不要恢复：正文先锁着。 */
+const locked = computed(() => needsContent.value && (!loaded.value || offer.value !== null))
+/** 底稿记在谁名下。 */
+const place = computed(() => (kind.value === 'edit' ? `edit:${basename.value}` : `create:${fromDir.value}`))
 /** 有正文或落点要填才分两栏；删除只剩理由与提交，单栏就够。 */
 const twoCol = computed(() => needsContent.value || needsLanding.value)
 /** 目标卡上那个动词，沿用原来的写法。 */
@@ -101,23 +129,76 @@ const TITLES: Record<ProposalKind, string> = {
 const blocked = computed(() => gates.value.filter((g) => !g.ok && g.level === 'error'))
 const canOverride = computed(() => isAdmin.value && blocked.value.length > 0)
 
-async function loadPrefill() {
-  if (!basename.value) kind.value = 'create'
-  // 表单不给（非 admin 的改内容 / 新建）就什么都不拉：原文这种东西拉了也没地方放。
+const unsaved = useUnsaved({
+  current: editing,
+  busy: () => busy.value,
+  leaves: (to, from) => placeIn(to.query) !== placeIn(from.query),
+  dialog,
+})
+
+/** 正在写的这一份；移动与删除没有正文，不留底。 */
+function editing(): Editing | null {
+  if (!needsContent.value || locked.value) return null
+  const { target_zone, target_dir, target_filename, rationale } = form
+  return {
+    what: place.value,
+    base: baseVersion.value,
+    content: form.content,
+    previous: previous.value,
+    changed: !sameText(form.content, pristine.value),
+    extra: { target_zone, target_dir, target_filename, rationale, evidence: form.evidence.map((e) => ({ ...e })) },
+  }
+}
+
+/** 地址里定下「在改哪一处」的那几项。 */
+function placeIn(query: LocationQuery): string {
+  return JSON.stringify([query.basename, query.kind, query.dir].map((v) => String(v ?? '')))
+}
+
+/** 从头开一张表单：头一次打开，和组件原地换了一篇。 */
+async function start() {
+  turn += 1
+  const here = visit()
+  basename.value = String(route.query.basename ?? '')
+  kind.value = (basename.value ? String(route.query.kind ?? '') || 'edit' : 'create') as ProposalKind
+  fromDir.value = String(route.query.dir ?? '')
+  Object.assign(form, blank())
+  baseVersion.value = pristine.value = ''
+  docTitle.value = docPath.value = docZone.value = ''
+  offer.value = previous.value = null
+  loaded.value = busy.value = false
+  error.value = ''
+  gates.value = []
+  try {
+    await loadPrefill(here)
+  } catch (err) {
+    if (here()) error.value = err instanceof ApiError ? err.message : '预填失败'
+  }
+}
+
+async function loadPrefill(here: () => boolean) {
+  // 表单不给（没有写权限）就什么都不拉：原文这种东西拉了也没地方放。
   if (!allowed.value) return
-  zonesPayload.value = await api.proposableZones()
+  const payload = await api.proposableZones()
+  if (!here()) return
+  zonesPayload.value = payload
   if (!basename.value) {
-    landIn(String(route.query.dir ?? ''))
+    landIn(fromDir.value)
+    // 等分区那个 watch 把开头写好
+    await nextTick()
+    if (here()) ready()
     return
   }
-  if (!form.target_zone) form.target_zone = zones.value[0] ?? ''
+  form.target_zone = zones.value[0] ?? ''
   const doc = await api.doc(basename.value)
+  if (!here()) return
   docTitle.value = doc.title
   docPath.value = doc.provenance.path
   docZone.value = doc.zone
   if (kind.value === 'edit') {
     const raw = await api.docRaw(basename.value)
-    form.content = raw.raw
+    if (!here()) return
+    form.content = pristine.value = raw.raw
     baseVersion.value = raw.version
   }
   if (kind.value === 'move') {
@@ -128,6 +209,43 @@ async function loadPrefill() {
     form.target_dir = root && parent.startsWith(root + '/') ? parent.slice(root.length + 1) : ''
     form.target_filename = rel.slice(rel.lastIndexOf('/') + 1)
   }
+  ready()
+}
+
+/** 载入完了：有上次没保存的就问一句。和现在的正文一样的不必问——那次其实存上了。 */
+function ready() {
+  loaded.value = true
+  if (!needsContent.value) return
+  const left = unsaved.find(place.value)
+  if (left && left.previous === null && sameText(left.content, form.content)) unsaved.drop(place.value)
+  else offer.value = left
+}
+
+/** 这篇在那之后被人改过。 */
+const moved = computed(() => !!offer.value && offer.value.base !== baseVersion.value)
+
+function restore() {
+  const left = offer.value
+  if (!left) return
+  Object.assign(form, left.extra)
+  if (moved.value) {
+    previous.value = withOlder(left.content, left.previous)
+  } else {
+    form.content = left.content
+    previous.value = left.previous
+  }
+  settle()
+}
+
+function discard() {
+  unsaved.drop(place.value)
+  settle()
+}
+
+/** 点过的那颗键没了，焦点交给编辑器；不滚动——光标在末尾，滚过去就到了整篇的底下。 */
+function settle() {
+  offer.value = null
+  void nextTick(() => formEl.value?.querySelector<HTMLElement>('.editor textarea')?.focus({ preventScroll: true }))
 }
 
 /** 从某个目录点进来的新建：落点先选好。分区取包住这个目录的最长那个。 */
@@ -150,33 +268,29 @@ function frontmatterFor(zone: string): string {
 watch(
   () => form.target_zone,
   (zone) => {
-    if (kind.value !== 'create' || form.content !== scaffold.value) return
-    scaffold.value = zone ? frontmatterFor(zone) : ''
-    form.content = scaffold.value
+    if (kind.value !== 'create' || form.content !== pristine.value) return
+    form.content = pristine.value = zone ? frontmatterFor(zone) : ''
   },
 )
 
-onMounted(() => {
-  void loadPrefill().catch((err) => {
-    error.value = err instanceof ApiError ? err.message : '预填失败'
-  })
-})
-
-watch(
-  () => [route.query.basename, route.query.kind],
-  ([nextBase, nextKind]) => {
-    basename.value = String(nextBase ?? '')
-    kind.value = (String(nextKind ?? '') || 'edit') as ProposalKind
-    void loadPrefill()
-  },
-)
+watch(() => placeIn(route.query), start, { immediate: true })
 
 function addEvidence() {
   form.evidence.push({ kind: 'source', value: '' })
 }
 
+/** 正文进了库（或进了提案）：不再算没保存，底稿也清掉。 */
+function settled(what: string, here: () => boolean) {
+  if (here()) {
+    pristine.value = form.content
+    previous.value = null
+  }
+  unsaved.drop(what)
+}
+
 /** 改内容 / 新建：直接保存，回到那一篇。 */
-async function save() {
+async function save(here: () => boolean) {
+  const what = place.value
   const landing = [zoneRoot.value, form.target_dir.trim()].filter(Boolean).join('/')
   const saved = await api.saveDoc({
     ...(kind.value === 'edit'
@@ -187,13 +301,17 @@ async function save() {
     sources: form.evidence.filter((e) => e.value.trim()),
   })
   toast.push(saved.note ? `已保存。${saved.note}` : '已保存', saved.note ? 'warn' : 'ok', !!saved.note)
+  settled(what, here)
   // 标题、目录可能变了：侧栏清单重拉
-  nav.reset()
-  void nav.load()
-  await router.push(`/doc/${saved.files[0].basename}`)
+  void nav.refresh()
+  if (here()) await router.push(`/doc/${saved.files[0].basename}`)
 }
 
 async function submit() {
+  if (busy.value || locked.value) return
+  const here = visit()
+  const name = docTitle.value || basename.value || form.target_filename.trim()
+  const doing = needsContent.value ? '保存' : '提交'
   busy.value = true
   error.value = ''
   // 先把覆盖意图定下来，再清闸门报告——canOverride 是从 gates 算出来的，
@@ -204,9 +322,10 @@ async function submit() {
   gates.value = []
   try {
     if (needsContent.value && !override) {
-      await save()
+      await save(here)
       return
     }
+    const what = place.value
     const why = form.rationale.trim() || (overriding ? '管理员覆盖写入规则' : '')
     const evidence = form.evidence.filter((e) => e.value.trim())
     const created = await api.propose({
@@ -224,13 +343,23 @@ async function submit() {
       rewrite_links: kind.value === 'move' && form.rewrite_links,
     })
     if (created.publish_error) {
-      toast.push(`提案 #${created.id} 已通过，但没落成盘：${created.publish_error}`, 'warn', true)
+      toast.push(`提案 #${created.id} 已通过，但还没完成：${created.publish_error}`, 'warn', true)
     } else if (form.apply || overriding) {
       toast.push(`已落库：${created.commit_sha?.slice(0, 10) ?? '完成'}`, 'ok')
     }
+    if (overriding) settled(what, here)
+    // 直接执行的已经落库：侧栏清单跟着变
+    if (created.commit_sha) void nav.refresh()
     // 提案详情在「我的贡献」里（我发起的提案也列在那里）。
-    await router.push({ name: 'my-proposal', params: { id: String(created.id) } })
+    if (here()) await router.push({ name: 'my-proposal', params: { id: String(created.id) } })
   } catch (err) {
+    if (!here()) {
+      // 会话没了的那一种不必说：人已经在登录页了
+      if (err instanceof Unauthorized) return
+      const why = err instanceof ApiError ? err.message : '提交失败'
+      toast.push(`「${name}」没${doing}上：${why}`, 'bad', true)
+      return
+    }
     if (err instanceof ApiError) {
       error.value = err.message
       gates.value = gateReportOf(err.detail).flatMap((f) => f.results)
@@ -241,7 +370,7 @@ async function submit() {
     await nextTick()
     errorEl.value?.scrollIntoView?.({ block: 'start' })
   } finally {
-    busy.value = false
+    if (here()) busy.value = false
   }
 }
 </script>
@@ -273,13 +402,23 @@ async function submit() {
     <!-- 闸门报告单独一张卡：原来嵌在红底的出错条里，「通过」那几行的绿字落在红底上读不清。
          卡片画在外面这一层：GateList 的根不带外观，往它根上挂类会和它自己的 scoped 规则打架。 -->
     <div v-if="gates.length" class="gatecard"><GateList :gates="gates" /></div>
+    <DraftOffer
+      v-if="offer"
+      :at="offer.saved_at"
+      :note="moved ? '这篇后来被人改过：恢复后放在编辑器下面，对照着改。' : ''"
+      @restore="restore"
+      @drop="discard"
+    />
 
-    <form class="proposeform" :class="{ split: twoCol }" @submit.prevent="submit">
+    <form ref="formEl" class="proposeform" :class="{ split: twoCol }" @submit.prevent="submit">
       <div v-if="basename" class="target">
         <ZoneTile :zone="docZone || null" :size="30" />
         <span class="what">{{ verb }} <strong>{{ docTitle || basename }}</strong></span>
         <code>{{ docPath }}</code>
-        <RouterLink class="button ghost small view" :to="`/doc/${basename}`">查看原文</RouterLink>
+        <!-- 开新标签页：对照着改，不离开编辑器 -->
+        <RouterLink class="button ghost small view" :to="`/doc/${basename}`" target="_blank" rel="noopener">
+          查看原文<ExternalLink :size="13" aria-hidden="true" />
+        </RouterLink>
       </div>
 
       <div v-if="twoCol" class="main">
@@ -317,7 +456,14 @@ async function submit() {
           </p>
         </section>
 
-        <SourceEditor v-if="needsContent" v-model="form.content" label="全文（含 frontmatter）" required />
+        <SourceEditor
+          v-if="needsContent"
+          v-model="form.content"
+          label="全文（含 frontmatter）"
+          required
+          :readonly="busy || locked"
+        />
+        <PreviousText v-if="previous !== null" :text="previous" />
       </div>
 
       <aside class="side">
@@ -385,13 +531,14 @@ async function submit() {
           type="submit"
           class="primary submit"
           :class="{ danger: kind === 'delete' }"
-          :disabled="busy"
+          :disabled="busy || locked"
         >
           <template v-if="needsContent">{{ busy ? '保存中…' : '保存' }}</template>
           <template v-else>{{ busy ? '提交中…' : form.apply ? `直接${TITLES[kind]}` : '提交，等人审' }}</template>
         </button>
       </aside>
     </form>
+    <AskDialog ref="dialog" />
   </div>
 </template>
 

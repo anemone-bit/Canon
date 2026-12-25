@@ -47,7 +47,7 @@ class _Commit:
     subject: str
     trailers: str
     body: str
-    #: 这篇在这次提交里的路径（改名时旧、新两个）
+    #: 这篇在这次提交里的路径（改名时旧、新两个）；merge 是它历来用过的全部路径，出 diff 时再筛
     paths: list[str] = field(default_factory=list)
 
     @property
@@ -55,10 +55,10 @@ class _Commit:
         return len(self.parents) > 1
 
 
-def _run(root: Path, *args: str) -> str:
+def _run(root: Path, *args: str, stdin: str | None = None) -> str:
     # --literal-pathspecs：库里既有文档的名字可以含 [、*、?，当 pathspec 传会被
     # 当成通配符——--follow 跟错文件、--merges / rev-list 混进别的文件的提交、diff 带出别的文件的内容
-    return _git(root, "--literal-pathspecs", "-c", "core.quotepath=false", *args)
+    return _git(root, "--literal-pathspecs", "-c", "core.quotepath=false", *args, stdin=stdin)
 
 
 def parse_trailer_block(text: str) -> dict[str, list[str]]:
@@ -121,7 +121,7 @@ def _commits(root: Path, path: str) -> list[_Commit]:
     merges: list[_Commit] = []
     for c in _log(root, "--merges", "--", *known):
         if c.sha not in seen:
-            c.paths = _present(root, c.sha, known)
+            c.paths = known
             merges.append(c)
             seen.add(c.sha)
     order = {
@@ -131,19 +131,29 @@ def _commits(root: Path, path: str) -> list[_Commit]:
     return sorted(follow + merges, key=lambda c: order.get(c.sha, len(order)))
 
 
-def _files_of(root: Path, c: _Commit) -> list[str]:
-    """这次提交动到的全部路径（merge 按带进主线的那些算）。"""
-    if c.merge:
-        raw = _run(root, "diff-tree", "-r", "--name-status", "--no-commit-id", c.parents[0], c.sha)
-    else:
-        raw = _run(root, "diff-tree", "-r", "--name-status", "-M", "--no-commit-id", "--root", c.sha)
-    return [p for line in raw.splitlines() if "\t" in line for p in line.split("\t")[1:]]
+def _files_of(root: Path, commits: list[_Commit]) -> dict[str, list[str]]:
+    """每次提交动到的全部路径（merge 按带进主线的那些算）。
+
+    一次问完：起一次 git 就要几十毫秒，逐个提交问的话，改过几百次的文档要等半分钟。
+    """
+    # 提交后面跟着父提交 = 只跟那一个比；改名算一删一增，新旧两个路径都在
+    asked = "".join(f"{c.sha} {c.parents[0]}\n" if c.merge else f"{c.sha}\n" for c in commits)
+    raw = _run(root, "diff-tree", "--stdin", "-r", "--root", "--no-renames", "--name-status", "-z", stdin=asked)
+    out: dict[str, list[str]] = {c.sha: [] for c in commits}
+    paths: list[str] = []
+    tokens = iter(raw.split("\0"))
+    for token in tokens:
+        if len(token) == 1:  # 状态字母，下一个是路径；不是状态的就是提交号
+            paths.append(next(tokens))
+        elif token:
+            paths = out[token]
+    return out
 
 
-def _entry(root: Path, c: _Commit, viewer: Viewer) -> dict[str, Any]:
+def _entry(c: _Commit, files: list[str], viewer: Viewer) -> dict[str, Any]:
     t = parse_trailer_block(c.trailers)
     kind = (_first(t, "change-type") or "").lower()
-    hidden = any(not viewer.can_see_dir(dir_for_path(p)) for p in _files_of(root, c))
+    hidden = any(not viewer.can_see_dir(dir_for_path(p)) for p in files)
     return {
         "sha": c.sha,
         "date": c.date,
@@ -167,10 +177,15 @@ def doc_history(conn: sqlite3.Connection, settings: Any, viewer: Viewer, basenam
         return None
     root = Path(settings.kb_root)
     try:
-        commits = [_entry(root, c, viewer) for c in _commits(root, doc.path)]
+        commits = _commits(root, doc.path)
+        files = _files_of(root, commits)
     except GitError:
-        commits = []  # 知识库不是 git 仓库（本机只读副本之类）：没有历史可讲
-    return {"basename": doc.basename, "path": doc.path, "commits": commits}
+        commits, files = [], {}  # 知识库不是 git 仓库（本机只读副本之类）：没有历史可讲
+    return {
+        "basename": doc.basename,
+        "path": doc.path,
+        "commits": [_entry(c, files[c.sha], viewer) for c in commits],
+    }
 
 
 def doc_commit_diff(
@@ -185,7 +200,8 @@ def doc_commit_diff(
         hit = next((c for c in _commits(root, doc.path) if c.sha.startswith(sha)), None)
         if hit is None:
             return None
-        visible = [p for p in hit.paths if viewer.can_see_dir(dir_for_path(p))]
+        paths = _present(root, hit.sha, hit.paths) if hit.merge else hit.paths
+        visible = [p for p in paths if viewer.can_see_dir(dir_for_path(p))]
         if not visible:
             diff = ""
         elif hit.merge:

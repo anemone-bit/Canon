@@ -4,7 +4,8 @@
 
 - 真实环境变量优先于 `.env`。
 - `.env` 从当前目录往上找，到仓库根为止。`CANON_ENV_FILE` 可以直接指定一个文件。
-- 不支持 `${VAR}` 展开，也不剥行尾的 `#` 注释。值里有空格或井号，用引号裹起来。
+- 值里有 `$`、空格或 `#`，用**单引号**裹起来，如 `CANON_ADMIN_PASSWORD='pa$word #1'`。用 Docker 时 `.env` 由 Compose 解析：不加单引号，`$word` 会被当成变量换成空，空格加 `#` 后面的会被剥掉，写在双引号里也照样展开 `$`。
+- 不用 Docker 时，`.env` 里只有 `CANON_` 开头的起作用。`FORWARDED_ALLOW_IPS`、`HTTPS_PROXY`、`NO_PROXY` 要设成真正的环境变量。
 
 ## 知识库与数据
 

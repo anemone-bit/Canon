@@ -78,11 +78,17 @@ def _land(
     raise LandingFailed(reason, code=_LAND_CODES.get(landed.code, 500), payload=payload)
 
 
-def _landed(landed: engine.Landed, site: str, c: Contribution, *, is_admin: bool) -> dict[str, Any]:
+def _landed(
+    landed: engine.Landed, site: str, contribution_id: int, settled: tuple[str, str | None], *, is_admin: bool
+) -> dict[str, Any]:
+    """``settled`` 是 ``contributions.settle`` 的返回值。"""
+    status, problem = settled
     out = readiness.mask_landed_for_viewer(landed.as_dict(), is_admin=is_admin)
     for f in out.get("files", []):
         f["url"] = doc_url(site, f["basename"])
-    out["contribution"] = {"id": c.id, "status": c.status}
+    out["contribution"] = {"id": contribution_id, "status": status}
+    if problem:
+        out["note"] = "；".join(filter(None, (out.get("note"), problem)))
     return out
 
 
@@ -134,6 +140,8 @@ def adopt(
     if from_draft and draft is not None:
         agent = f"canon-triage ({draft.model})" if draft.model else "canon-triage"
     text = (note or "").strip()
+    # 收尾（mark_landed）也查，但那时 commit 已经推上去了
+    contributions._limit("采纳备注", text, contributions.DESCRIPTION_MAX)
     # 先占位再落库：落库那几秒里别人的驳回 / 转待修复、提交人的撤回都拿 409「另一位审核人正在
     # 采纳」，不会「commit 已经推上去、记录却成了驳回」；落库没成就把占位还回去
     contributions.hold_for_landing(conn, c, me, now=now)
@@ -164,10 +172,10 @@ def adopt(
     except BaseException:
         contributions.release_landing(conn, c.id, me)
         raise
-    updated = contributions.mark_landed(
-        conn, c.id, reviewer=me, commit=landed.commit, note=text, draft_edited=edited, now=now
+    settled = contributions.settle(
+        conn, contributions.mark_landed, c, reviewer=me, commit=landed.commit, note=text, draft_edited=edited, now=now
     )
-    return _landed(landed, site, updated, is_admin=viewer.is_admin)
+    return _landed(landed, site, c.id, settled, is_admin=viewer.is_admin)
 
 
 def fix(
@@ -200,9 +208,10 @@ def fix(
     version = (base_version or "").strip()
     if not version:
         raise Invalid("修复要带 base_version（编辑器载入时的版本）")
+    text = (note or "").strip()
+    contributions._limit("修复备注", text, contributions.DESCRIPTION_MAX)  # 要在落库之前，同 adopt
     c = contributions.claim(conn, settings, viewer, c.id, now=now, auto=True)
     me = viewer.user_id or "?"
-    text = (note or "").strip()
     landed = _land(
         conn,
         settings,
@@ -224,9 +233,10 @@ def fix(
         ),
         stale=STALE_EDIT,
     )
-    updated = contributions.mark_fixed(
+    settled = contributions.settle(
         conn,
-        c.id,
+        contributions.mark_fixed,
+        c,
         fixer=me,
         commit=landed.commit,
         note=text,
@@ -234,7 +244,7 @@ def fix(
         touched_target=True,
         now=now,
     )
-    return _landed(landed, site, updated, is_admin=viewer.is_admin)
+    return _landed(landed, site, c.id, settled, is_admin=viewer.is_admin)
 
 
 def detail(

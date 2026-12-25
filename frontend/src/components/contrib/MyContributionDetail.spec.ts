@@ -183,3 +183,35 @@ describe('我的贡献 · 详情', () => {
     expect(w.get('.landed a').text()).toBe('看这次修改（3f9c21a889）')
   })
 })
+
+describe('我的贡献 · 上一条还没返回就去看下一条', () => {
+  async function moveOn(settle: (done: { ok: (v: unknown) => void; fail: (e: unknown) => void }) => void) {
+    contribution.mockImplementation(async (id: number) => detail({ id, status: 'rejected', actions: ['reopen'] }))
+    let done!: { ok: (v: unknown) => void; fail: (e: unknown) => void }
+    contributionAct.mockImplementationOnce(() => new Promise((ok, fail) => (done = { ok, fail })))
+    const w = await mountDetail()
+    await w.get('.acts textarea').setValue('第一条的理由')
+    await button(w, '重新打开')!.trigger('click')
+    await w.setProps({ id: 58 })
+    await flushPromises()
+    expect(button(w, '重新打开')!.attributes('disabled')).toBeUndefined()
+    await w.get('.acts textarea').setValue('我给第二条写的理由')
+    settle(done)
+    await flushPromises()
+    return { w, text: (w.get('.acts textarea').element as HTMLTextAreaElement).value }
+  }
+
+  it('上一条成功：提示与列表照旧，下一条刚写的理由不动', async () => {
+    const { w, text } = await moveOn((done) => done.ok({}))
+    expect(useToast().items.map((t) => t.text)).toEqual(['已重新打开，会重新预处理'])
+    expect(w.emitted('changed')).toHaveLength(1)
+    expect(text).toBe('我给第二条写的理由')
+  })
+
+  it('上一条失败：原因用提示说清是哪一条，不画在下一条下面', async () => {
+    const { w, text } = await moveOn((done) => done.fail(new ApiError(409, '超过 30 天了')))
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+    expect(text).toBe('我给第二条写的理由')
+    expect(useToast().items.map((t) => [t.text, t.tone, t.sticky])).toEqual([['贡献 #57：超过 30 天了', 'bad', true]])
+  })
+})

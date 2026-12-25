@@ -1,7 +1,7 @@
 """就绪自检：线上工作副本能不能落库，不能的话为什么。
 
 检查项：``kb_root`` 是 git 仓库的**根**、有 ``origin``、当前分支有上游、没停在 merge / rebase
-中间、工作树干净（未跟踪文件也算脏）、``git push --dry-run`` 能通。任何一条不满足 → 未就绪，
+中间、没有 ``index.lock``、工作树干净（未跟踪文件也算脏）、``git push --dry-run`` 能通。任何一条不满足 → 未就绪，
 所有写入口回这个原因。工作树脏了**不自动清理**，由管理员 ``canon writeback repair`` 看过再定。
 
 - ``quick_check``：不碰网络的那几条，引擎每次落库都在锁里跑；
@@ -35,6 +35,8 @@ NOT_READY_TTL = 60
 REFRESH_TIMEOUT = 1.0
 #: .git 目录里这些东西在 = 停在 merge / rebase / cherry-pick / revert 中间
 IN_PROGRESS = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD")
+#: git 改 index 时占着的锁；写到一半被强杀会留下它，之后每次写入都失败
+INDEX_LOCK = "index.lock"
 NOT_A_REPO = "知识库目录不是 git 仓库的根（CANON_KB_ROOT 要指向线上工作副本）"
 #: ``push --dry-run`` 的超时（秒）：挂起的远端不该卡住这次自检，更不该连带卡住
 #: 它占着的写锁——落库与这次请求都在等同一把锁。
@@ -112,6 +114,11 @@ def quick_check(root: Path, maint_dir: Path) -> str | None:
     upstream = git_run(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
     if upstream.returncode != 0:
         return "当前分支没有上游（在工作副本里 git push -u origin <分支> 一次）"
+    if (gd / INDEX_LOCK).exists():
+        return (
+            f"工作副本里有 .git/{INDEX_LOCK}：有 git 正在运行，或者上次写到一半被强行中断了，"
+            "请管理员运行 canon writeback repair"
+        )
     stuck = [m for m in IN_PROGRESS if (gd / m).exists()]
     if stuck:
         return (

@@ -232,7 +232,7 @@ def test_listing_filters(indexed_mini):
 
 def test_diff_for_a_new_document_is_all_additions(indexed_mini):
     conn, _ = indexed_mini
-    d = diff_for(conn, _submit(conn))
+    d = diff_for(conn, ADMIN, _submit(conn))
     assert "+# 新东西" in d
     assert not [line for line in d.splitlines() if line.startswith("-") and not line.startswith("---")]
 
@@ -251,6 +251,6 @@ def test_diff_for_an_edit_shows_both_sides(indexed_mini):
             "\n# crm 库表结构\n\n改过的正文。\n"
         ),
     )
-    d = diff_for(conn, p)
+    d = diff_for(conn, ADMIN, p)
     assert "+改过的正文。" in d
     assert any(line.startswith("-") and "回到" in line for line in d.splitlines())

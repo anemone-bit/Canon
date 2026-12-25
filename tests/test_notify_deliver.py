@@ -124,6 +124,21 @@ def later(hours):
     return datetime.datetime.now(CST) + datetime.timedelta(hours=hours)
 
 
+def timed(kb, kind, now):
+    """入队一条不来自流水的通知（摘要 / 告警），返回 id。"""
+    digest = kind == "digest"
+    return outbox.enqueue(
+        kb.conn,
+        channel="group",
+        kind=kind,
+        subject_kind="digest" if digest else "system",
+        subject_id=0,
+        payload={"date": now.date().isoformat(), "pending": 1} if digest else {"state": "bad", "since": now.isoformat()},
+        dedup_key=f"{kind}:{now.isoformat()}",
+        now=now,
+    )
+
+
 # ── 基本投递 ─────────────────────────────────────────────────────
 
 
@@ -483,6 +498,40 @@ def test_a_proposal_that_landed_meanwhile_is_skipped(kb):
     collect(kb.conn, s)
     P.reject(kb.conn, V(kb, "boss"), p.id, "不删")
     assert run(kb, s, net)["skipped"] == 1 and net.calls == []
+
+
+@pytest.mark.parametrize("kind", ["digest", "alert_push"])
+def test_a_digest_or_alert_left_over_from_a_long_pause_is_not_sent(kb, kind):
+    """机器人停用了两个月才重新配上：当时没发出去的摘要和告警已经不是现在的事了。"""
+    s, net = armed(kb), Net()
+    timed(kb, kind, later(-60 * 24))
+    assert run(kb, s, net) == {"sent": 0, "retry": 0, "skipped": 1}
+    [row] = rows(kb)
+    assert (row["status"], row["error"]) == ("skipped", deliver.SKIP_STALE) and net.calls == []
+
+
+@pytest.mark.parametrize("kind", ["digest", "alert_push"])
+def test_an_old_digest_or_alert_retried_by_hand_still_goes_out(kb, kind):
+    """``canon notify retry`` 是人点名要重发的，不按过期算。"""
+    s, net = armed(kb), Net()
+    nid = timed(kb, kind, later(-60 * 24))
+    run(kb, s, net)
+    assert outbox.retry(kb.conn, nid)
+    assert run(kb, s, net)["sent"] == 1
+
+
+def test_a_backed_off_alert_is_not_stale(kb):
+    s, net = armed(kb), Net()
+    timed(kb, "alert_push", later(-3))
+    assert run(kb, s, net)["sent"] == 1
+
+
+def test_a_review_that_is_still_pending_is_sent_however_old(kb):
+    """待审的发之前按当前状态复核过：还没审，就还值得说。"""
+    s, net = armed(kb), Net()
+    submit(kb)
+    collect(kb.conn, s)
+    assert run(kb, s, net, now=later(60 * 24))["sent"] == 1
 
 
 def test_a_deleted_subject_is_skipped(kb):

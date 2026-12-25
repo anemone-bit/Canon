@@ -416,3 +416,106 @@ describe('同义词扩展', () => {
     expect(plain.text()).not.toContain('只搜原词时没有找到')
   })
 })
+
+describe('结果数与翻页', () => {
+  const names = (w: VueWrapper) => w.findAll('.hit-title').map((t) => t.text())
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => hit(`d${from + i}`))
+  const page = (from: number, to: number, total?: number) => ({
+    query: '退款',
+    count: to - from + 1,
+    ...(total === undefined ? {} : { total }),
+    match: 'all',
+    dropped: [],
+    terms: [],
+    results: range(from, to),
+  })
+  const more = (w: VueWrapper) => w.find('.morerow button')
+
+  beforeEach(() => {
+    route.query = { q: '退款' }
+  })
+
+  it('写的是一共命中多少篇，不是这一页的条数；还有没显示的就说出来，给一颗「再看 50 条」', async () => {
+    search.mockResolvedValue(page(1, 50, 1234))
+    const w = mount(SearchView)
+    await flushPromises()
+    expect(w.get('.resultcount').text()).toBe('1,234 条结果')
+    expect(w.get('.morerow').text()).toContain('已显示 50 条')
+    expect(more(w).text()).toBe('再看 50 条')
+  })
+
+  it('一页就放得下：没有按钮', async () => {
+    search.mockResolvedValue(page(1, 3, 3))
+    const w = mount(SearchView)
+    await flushPromises()
+    expect(w.get('.resultcount').text()).toBe('3 条结果')
+    expect(more(w).exists()).toBe(false)
+  })
+
+  it('点了接着往下加：带 offset、筛选照旧，顺序不变、不重复；加完按钮就没了', async () => {
+    route.query = { q: '退款', service: 'pay' }
+    search.mockResolvedValueOnce(page(1, 50, 72))
+    const w = mount(SearchView)
+    await flushPromises()
+    expect(more(w).text()).toBe('再看 22 条')
+    // 搜索框里改了字还没提交：续的仍是眼前这一次的检索
+    await w.get('input[type="search"]').setValue('别的词')
+    // 两页之间库里多了一篇：上一页的最后两条又落进这一页
+    search.mockResolvedValueOnce(page(49, 72, 72))
+    await more(w).trigger('click')
+    await flushPromises()
+    expect(search.mock.calls[1][0]).toEqual({ ...search.mock.calls[0][0], offset: 50 })
+    expect(search.mock.calls[1][0]).toMatchObject({ q: '退款', service: 'pay' })
+    expect(names(w)).toEqual(range(1, 72).map((h) => h.basename))
+    expect(more(w).exists()).toBe(false)
+  })
+
+  it('没取到：说原因，已经显示的都留着，可以再点', async () => {
+    search.mockResolvedValueOnce(page(1, 50, 80))
+    const w = mount(SearchView)
+    await flushPromises()
+    search.mockRejectedValueOnce(new Error('连不上服务器，检查网络后重试。'))
+    await more(w).trigger('click')
+    await flushPromises()
+    expect(w.get('.morerow [role="alert"]').text()).toBe('连不上服务器，检查网络后重试。')
+    expect(names(w)).toHaveLength(50)
+    search.mockResolvedValueOnce(page(51, 80, 80))
+    await more(w).trigger('click')
+    await flushPromises()
+    expect(search.mock.calls[2][0]).toMatchObject({ offset: 50 })
+    expect(names(w)).toHaveLength(80)
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('等着的时候再点不重复发', async () => {
+    search.mockResolvedValueOnce(page(1, 50, 200))
+    const w = mount(SearchView)
+    await flushPromises()
+    search.mockReturnValueOnce(new Promise(() => {}))
+    await more(w).trigger('click')
+    await more(w).trigger('click')
+    expect(search).toHaveBeenCalledTimes(2)
+    // 不用 disabled：焦点会掉到 <body>
+    expect(more(w).attributes('disabled')).toBeUndefined()
+    expect(more(w).attributes('aria-busy')).toBe('true')
+  })
+
+  it('后面那页是空的（两页之间删掉了）：不留一颗点了没反应的按钮', async () => {
+    search.mockResolvedValueOnce(page(1, 50, 60))
+    const w = mount(SearchView)
+    await flushPromises()
+    search.mockResolvedValueOnce({ ...page(1, 0, 60), results: [] })
+    await more(w).trigger('click')
+    await flushPromises()
+    expect(names(w)).toHaveLength(50)
+    expect(more(w).exists()).toBe(false)
+  })
+
+  it('老后端没有 total：照旧写条数，没有按钮', async () => {
+    search.mockResolvedValue(page(1, 50))
+    const w = mount(SearchView)
+    await flushPromises()
+    expect(w.get('.resultcount').text()).toBe('50 条结果')
+    expect(more(w).exists()).toBe(false)
+  })
+})

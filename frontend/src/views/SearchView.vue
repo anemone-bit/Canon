@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { FileSearch, Search } from 'lucide-vue-next'
-import { computed, reactive, watch } from 'vue'
+import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { LocationQueryRaw } from 'vue-router'
 
@@ -11,11 +11,12 @@ import ZoneTile from '../components/ZoneTile.vue'
 import { api } from '../api'
 import { placeOf } from '../lib/docPath'
 import { highlight, snippetParts } from '../lib/highlight'
+import { fmtCount } from '../lib/home'
 import { swapTerm } from '../lib/synonyms'
 import { useAsync } from '../lib/useAsync'
 import { zoneLabel } from '../lib/layout'
 import { zoneColor } from '../lib/zoneColor'
-import type { SearchResponse } from '../types'
+import type { SearchHit, SearchResponse } from '../types'
 
 const route = useRoute()
 const router = useRouter()
@@ -33,6 +34,9 @@ const form = reactive({
 
 const { data: facets } = useAsync(() => api.facets())
 
+/** 一页几条。 */
+const PAGE = 50
+
 const params = computed(() => ({
   q: form.q,
   service: form.service,
@@ -40,19 +44,82 @@ const params = computed(() => ({
   stale_before: form.stale_before,
   zone: form.zone,
   tag: form.tag,
-  limit: 50,
+  limit: PAGE,
   ...(form.exact ? { exact: 1 } : {}),
 }))
+
+// ── 续页：接在第一页后面 ──
+const extra = shallowRef<SearchHit[]>([])
+/** 已经要过多少条，也就是下一页的 offset。按要过的算、不按显示的算：去重之后显示的会少几条。 */
+const taken = ref(PAGE)
+/** 续页带回来的最新总数；没翻过页就用第一页的。 */
+const latestTotal = ref<number | null>(null)
+const loadingMore = ref(false)
+const moreError = ref('')
+/** 眼前这份结果是按什么条件搜的。续页照它来，不看表单——框里可能改了字还没提交。 */
+let asked: Record<string, unknown> = {}
+/** 每重搜一次 +1：上一次检索的续页晚到时，认得出自己过期了。 */
+let round = 0
 
 const {
   data: results,
   loading,
   error,
 } = useAsync<SearchResponse | null>(
-  async () =>
-    form.q.trim() || form.tag ? await api.search(params.value) : null,
+  async () => {
+    round += 1
+    asked = params.value
+    extra.value = []
+    taken.value = PAGE
+    latestTotal.value = null
+    loadingMore.value = false
+    moreError.value = ''
+    return form.q.trim() || form.tag ? await api.search(asked) : null
+  },
   { watch: () => route.fullPath },
 )
+
+const total = computed(() => latestTotal.value ?? results.value?.total ?? results.value?.count ?? 0)
+/** 下一页还有几条；老后端没有 total，不知道还有没有，就不给按钮。 */
+const nextCount = computed(() =>
+  results.value?.total === undefined ? 0 : Math.min(PAGE, Math.max(0, total.value - taken.value)),
+)
+
+/** 已经取到的全部结果。翻页之间库可能变了、同一篇落进两页：先到的留着。 */
+const found = computed(() => {
+  const seen = new Set<string>()
+  return [...(results.value?.results ?? []), ...extra.value].filter(
+    (h) => !seen.has(h.basename) && seen.add(h.basename),
+  )
+})
+
+const listEl = ref<HTMLOListElement | null>(null)
+const moreButton = ref<HTMLButtonElement | null>(null)
+
+async function loadMore() {
+  if (loadingMore.value) return
+  const mine = round
+  const shown = found.value.length
+  loadingMore.value = true
+  moreError.value = ''
+  try {
+    const page = await api.search({ ...asked, offset: taken.value })
+    if (mine !== round) return
+    extra.value = [...extra.value, ...page.results]
+    latestTotal.value = page.total ?? total.value
+    // 后面其实没有了（两页之间删掉了几篇）：别留一颗点了没反应的按钮
+    taken.value = page.results.length ? taken.value + PAGE : total.value
+    // 焦点跟到新加的第一条：按钮已经被推到几十条以后了。人已经去别处了（在搜索框里打字）就不抢。
+    const at = document.activeElement
+    if (at && at !== document.body && at !== moreButton.value) return
+    await nextTick()
+    listEl.value?.querySelectorAll<HTMLElement>('.hit-title')[shown]?.focus({ preventScroll: true })
+  } catch (err) {
+    if (mine === round) moreError.value = err instanceof Error && err.message ? err.message : '加载失败'
+  } finally {
+    if (mine === round) loadingMore.value = false
+  }
+}
 
 /**
  * 每条结果要画的东西一次算好：在哪个目录、标题分段、片段分段。
@@ -60,7 +127,7 @@ const {
  */
 const hits = computed(() => {
   const terms = results.value?.terms ?? []
-  return (results.value?.results ?? []).map((h) => ({
+  return found.value.map((h) => ({
     hit: h,
     place: placeOf(h.provenance.path),
     title: highlight(h.title, terms),
@@ -89,7 +156,7 @@ function queryWithoutExact(): LocationQueryRaw {
 }
 
 /**
- * 点一个同义词：把查询里的原词换成它重搜（看到排在 50 条之外的同义词命中的路）。
+ * 点一个同义词：把查询里的原词换成它重搜。同义词命中排在字面命中后面，常在好几页以后，换个词一步就能看到。
  * 换的是这次结果对应的查询，不是搜索框里的字——框里改了还没提交时，提示行说的仍是上一次的查询。
  */
 function swapLink(term: string, synonym: string) {
@@ -193,7 +260,7 @@ watch(
       </div>
 
       <template v-else-if="results">
-        <p class="resultcount">{{ results.count }} 条结果</p>
+        <p class="resultcount">{{ fmtCount(total) }} 条结果</p>
         <!-- 扩展了什么、多找到几篇。零命中时后端也照样报出试过的同义词，所以这一行不跟着结果走 -->
         <p v-if="form.exact" class="notice">
           正在只搜原词 · <RouterLink :to="{ name: 'search', query: queryWithoutExact() }">恢复同义词扩展</RouterLink>
@@ -213,7 +280,7 @@ watch(
         </p>
         <p v-else-if="results.match === 'any'" class="notice">已放宽到任一命中（OR）。</p>
 
-        <ol class="hits">
+        <ol ref="listEl" class="hits">
           <li v-for="v in hits" :key="v.hit.basename" class="hit" :class="{ stale: v.hit.provenance.stale }">
             <p class="hit-place">
               <ZoneTile :zone="v.place.tile" :size="16" />
@@ -237,6 +304,20 @@ watch(
             </div>
           </li>
         </ol>
+        <div v-if="nextCount" class="morerow">
+          <p v-if="moreError" class="notice notice-bad" role="alert">{{ moreError }}</p>
+          <!-- 等的时候不用 disabled：焦点会掉到 <body> -->
+          <button
+            ref="moreButton"
+            type="button"
+            :aria-busy="loadingMore"
+            :aria-disabled="loadingMore"
+            @click="loadMore"
+          >
+            {{ loadingMore ? '加载中…' : `再看 ${nextCount} 条` }}
+          </button>
+          <span class="shown">已显示 {{ fmtCount(hits.length) }} 条</span>
+        </div>
 
         <!-- 只搜原词的零命中不代表库里没有：同义词也许找得到（上面那一行有「恢复同义词扩展」） -->
         <EmptyState
@@ -452,6 +533,22 @@ select.filter {
   gap: 0.35rem 0.6rem;
   color: var(--fg-dim);
   font-size: 0.8rem;
+}
+
+.morerow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.9rem;
+  margin-top: 1rem;
+}
+.morerow .notice {
+  flex: 1 0 100%;
+  margin: 0;
+}
+.shown {
+  color: var(--fg-dim);
+  font-size: 0.84rem;
 }
 
 @media (max-width: 640px) {

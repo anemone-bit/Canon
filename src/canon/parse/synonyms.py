@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from canon.core.db import set_meta
 from canon.parse.markdown_scan import _fence_mask
-from canon.parse.tokenizer import query_tokens
+from canon.parse.tokenizer import _WORD_RE, query_tokens
 
 log = logging.getLogger("canon.synonyms")
 
@@ -41,16 +41,14 @@ MAX_TERM_TOKENS = 6
 _HEAD = "等价词"
 _ONEWAY = "单向带上"
 
-#: token 里至少得有一个字母、数字或汉字；``_`` ``-`` ``#`` 这类分词器放行的纯符号不算词
-_WORD_RE = re.compile(r"[0-9A-Za-z一-鿿]")
 #: 没被反斜杠转义的 ``|``
 _PIPE_RE = re.compile(r"(?<!\\)\|")
 #: 分隔行的一格：``---``、``:---``、``---:``、``:---:``
 _DELIM_CELL_RE = re.compile(r"^:?-+:?$")
 #: 一格里多个词的分隔符。**空格不是**——``code review`` 是一个词
 _TERM_SPLIT_RE = re.compile(r"[、，,；;]")
-#: 词两边的空白、反引号、加粗星号
-_TERM_TRIM_RE = re.compile(r"^[\s`*]+|[\s`*]+$")
+#: 词两边的空白、反引号、加粗星号。反向断言让词中间的一大片空格只扫一遍，不从每个位置重来
+_TERM_TRIM_RE = re.compile(r"^[\s`*]+|(?<![\s`*])[\s`*]+$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +90,7 @@ class Parsed:
 
 
 def term_tokens(text: str) -> tuple[str, ...]:
-    """一个词的身份：查询分词器（``query_tokens``）切出的 token，去掉不含字母、数字、汉字的，转小写。"""
+    """一个词的身份：查询分词器（``query_tokens``）切出的 token，去掉不含字母、数字、文字的，转小写。"""
     return tuple(t.lower() for t in query_tokens(text) if _WORD_RE.search(t))
 
 

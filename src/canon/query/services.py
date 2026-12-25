@@ -11,6 +11,9 @@ import sqlite3
 from typing import Any
 
 from canon.core.layout import Layout, layout_of
+from canon.identity.access import Viewer
+from canon.query.docs import scope_clause
+
 
 def rebuild_services(conn: sqlite3.Connection) -> tuple[int, int]:
     """重建 service 与 service_edge，返回 (服务数, 边数)。
@@ -115,15 +118,35 @@ def service_names(conn: sqlite3.Connection) -> list[str]:
     return [r["name"] for r in conn.execute("SELECT name FROM service ORDER BY name")]
 
 
-def docs_for_service(conn: sqlite3.Connection, name: str) -> list[sqlite3.Row]:
-    """该服务名下的全部文档，按分区再按路径排序。目录墙由调用方逐条 ``viewer.can_see_dir`` 过。"""
+def docs_for_service(conn: sqlite3.Connection, name: str, *, viewer: Viewer) -> list[sqlite3.Row]:
+    """该服务名下看得见的文档，按分区再按路径排序。"""
+    scope = scope_clause(conn, viewer)
+    if scope is None:
+        return []
+    clause, params = scope
+    edge, edge_params = visible_edge_sql(conn, viewer, "e")
     return conn.execute(
         "SELECT DISTINCT d.id, d.path, d.basename, d.title, d.zone, d.dir "
         "FROM service_edge e JOIN doc d ON d.id = e.doc "
-        "WHERE e.service = ? AND d.visibility = 'public' "
+        f"WHERE e.service = ? AND {clause} AND {edge} "
         "ORDER BY d.zone, d.path",
-        (name,),
+        [name, *params, *edge_params],
     ).fetchall()
+
+
+def service_doc_counts(conn: sqlite3.Connection, *, viewer: Viewer) -> dict[str, int]:
+    """服务名 → 看得见的文档数。没有看得见的文档的服务不在里面。"""
+    scope = scope_clause(conn, viewer)
+    if scope is None:
+        return {}
+    clause, params = scope
+    edge, edge_params = visible_edge_sql(conn, viewer, "e")
+    rows = conn.execute(
+        "SELECT e.service, count(DISTINCT d.id) AS n FROM service_edge e JOIN doc d ON d.id = e.doc "
+        f"WHERE {clause} AND {edge} GROUP BY e.service",
+        [*params, *edge_params],
+    ).fetchall()
+    return {r["service"]: r["n"] for r in rows}
 
 
 def public_service_sql(name: str) -> str:
@@ -135,20 +158,66 @@ def public_service_sql(name: str) -> str:
     )
 
 
-def public_services(conn: sqlite3.Connection, name: str | None = None) -> list[dict[str, Any]]:
-    """全部服务，按名字排序；给了 ``name`` 就只看那一个。对外的出口只从这里读 service 表。
+def visible_service_sql(conn: sqlite3.Connection, viewer: Viewer, name: str) -> tuple[str, list[Any]]:
+    """SQL 条件（与参数）：服务名 ``name``（一个列名）是这个人看得见的——至少有一篇他看得见的文档自己带着
+    这个名字：写着 ``service``、放在它的目录下、文件名以它开头，或者就是它的档案。
 
-    档案取同名服务档案里 id 最大的一篇（与 ``rebuild_services`` 同名时后来者胜一致），domain 读它的
-    frontmatter；没有档案的是外部服务。
+    只被档案的 ``sources`` 点到名的不算：服务名写在档案上，档案看不见，就不能顺着这条边把名字说出来。
     """
+    scope = scope_clause(conn, viewer, alias="seen")
+    if scope is None:
+        return "0", []
+    clause, params = scope
+    return (
+        f"({public_service_sql(name)} AND ("
+        "EXISTS (SELECT 1 FROM service_edge ve JOIN doc seen ON seen.id = ve.doc "
+        f"WHERE ve.service = {name} AND ve.derivation <> 'profile_sources' AND {clause}) "
+        # 索引要点名：不点名时 SQLite 按目录找，每个服务都把看得见的文档翻一遍
+        "OR EXISTS (SELECT 1 FROM doc seen INDEXED BY idx_doc_kind "
+        f"WHERE seen.basename = {name} AND seen.kind = 'service' AND {clause})))",
+        [*params, *params],
+    )
+
+
+def visible_edge_sql(conn: sqlite3.Connection, viewer: Viewer, edge: str) -> tuple[str, list[Any]]:
+    """SQL 条件（与参数）：``service_edge`` 的一行（别名 ``edge``）对这个人算不算数。凡是读这张表给人看的都要带上。
+
+    档案的 ``sources`` 连出来的边只写在档案里：档案看不见，这条边就不存在。边和它那篇文档都看得见，服务名
+    就一定看得见，不用再过一遍 ``visible_service_sql``。
+    """
+    scope = scope_clause(conn, viewer, alias="dossier")
+    if scope is None:
+        return "0", []
+    clause, params = scope
+    return (
+        f"({edge}.derivation <> 'profile_sources' OR {edge}.service IN ("
+        f"SELECT dossier.basename FROM doc dossier WHERE dossier.kind = 'service' AND {clause}))",
+        params,
+    )
+
+
+def public_services(
+    conn: sqlite3.Connection, name: str | None = None, *, viewer: Viewer
+) -> list[dict[str, Any]]:
+    """这个人看得见的服务，按名字排序；给了 ``name`` 就只看那一个。对外的出口只从这里读 service 表。
+
+    档案取同名服务档案里看得见的、id 最大的一篇（与 ``rebuild_services`` 同名时后来者胜一致），domain 读它的
+    frontmatter；没有（看得见的）档案的是外部服务。
+    """
+    scope = scope_clause(conn, viewer)
+    if scope is None:
+        return []
+    clause, dossier_params = scope
+    seen, seen_params = visible_service_sql(conn, viewer, "s.name")
     sql = (
         "SELECT s.name, p.id AS profile_doc, p.basename AS profile, p.frontmatter AS profile_fm "
         "FROM service s LEFT JOIN doc p ON p.id = ("
-        "  SELECT max(d.id) FROM doc d WHERE d.visibility = 'public' "
-        "  AND d.kind = 'service' AND d.basename = s.name) "
-        f"WHERE {public_service_sql('s.name')}"
+        # 索引点名，同 visible_service_sql
+        "  SELECT max(d.id) FROM doc d INDEXED BY idx_doc_kind "
+        f"  WHERE {clause} AND d.kind = 'service' AND d.basename = s.name) "
+        f"WHERE {seen}"
     )
-    params: list[Any] = []
+    params: list[Any] = [*dossier_params, *seen_params]
     if name is not None:
         sql += " AND s.name = ?"
         params.append(name)

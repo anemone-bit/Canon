@@ -36,6 +36,12 @@ def is_empty(root: Path) -> bool:
     return not root.exists() or (root.is_dir() and not any(root.iterdir()))
 
 
+def can_fill(root: Path) -> bool:
+    """目录空着、也写得进去，才往里放内容。写不进去的空目录多半是只读挂载，或路径写错、Docker 顺手建出来的。"""
+    root = Path(root)
+    return is_empty(root) and (not root.exists() or os.access(root, os.W_OK))
+
+
 def bare_path(settings: Any) -> Path:
     """知识库的远端仓库：配了 ``CANON_BARE_REPO`` 用它，没配就放在知识库旁边（``<目录名>.git``）。"""
     if settings.bare_repo is not None:
@@ -60,27 +66,34 @@ def _connect_remote(root: Path, bare: Path) -> None:
 
     init_bare(bare)
     _git(root, "remote", "add", "origin", str(bare))
-    _git(root, "push", "-q", "-u", "origin", "HEAD")
+    try:
+        _git(root, "push", "-q", "-u", "origin", "HEAD")
+    except GitError:
+        git_run(root, "remote", "remove", "origin")  # 留着它，下次就当已经接好了
+        raise
 
 
-def _mark(root: Path) -> None:
+def mark(root: Path) -> None:
     (Path(_git(root, "rev-parse", "--absolute-git-dir").strip()) / MANAGED_MARK).write_text(
         "这个仓库由 canon 建：没设 CANON_WRITEBACK_ENABLED 时，站内编辑默认开\n", encoding="utf-8"
     )
 
 
 def create(settings: Any) -> list[str]:
-    """往空的知识库目录里放起步内容。目录不空、或关了 ``CANON_STARTER`` 就什么都不做。"""
+    """往空的知识库目录里放起步内容。目录不空、写不进去、或关了 ``CANON_STARTER`` 就什么都不做。"""
     from canon.gitserve.bootstrap import ensure_live_copy, has_main
 
     root = Path(settings.kb_root)
-    if not is_empty(root):
+    if not can_fill(root):
         return []
     bare = bare_path(settings)
     if _has_git() and (bare / "HEAD").is_file() and has_main(bare):
         # 远端还在、工作副本没了：克隆回来，不另起一份
         ensure_live_copy(dataclasses.replace(settings, bare_repo=bare))
-        return [f"已从 {bare} 恢复知识库"]
+        # 还是 canon 建的那个库：补上标记，不然站内编辑悄悄关掉。CANON_STARTER=0 是「把别处的库推上来」时设的，不补
+        if settings.starter:
+            mark(root)
+        return [f"已从 {bare} 克隆出知识库 {root}"]
     if not settings.starter:
         return []
     root.mkdir(parents=True, exist_ok=True)
@@ -94,7 +107,7 @@ def create(settings: Any) -> list[str]:
     try:
         _first_commit(root, "起步内容")
         _connect_remote(root, bare)
-        _mark(root)
+        mark(root)
     except GitError as exc:
         raise StarterError(f"起步知识库的 git 仓库没建成：{exc}") from exc
     return lines
@@ -105,6 +118,7 @@ def adopt(settings: Any) -> list[str]:
 
     已经是 git 仓库的：有 ``origin`` 就不动它，没有就配一个同机的 bare 远端。
     """
+    from canon.gitserve.bootstrap import has_main
     from canon.writeback.readiness import git_dir
 
     root = Path(settings.kb_root)
@@ -117,11 +131,11 @@ def adopt(settings: Any) -> list[str]:
             lines.append(f"已把 {root} 建成 git 仓库，提交了现有文件")
         if git_run(root, "remote", "get-url", "origin").returncode != 0:
             bare = bare_path(settings)
-            if (bare / "HEAD").is_file():
-                raise StarterError(f"{bare} 已经是一个仓库，不敢往里推：用 CANON_BARE_REPO 换一个位置")
+            if (bare / "HEAD").is_file() and has_main(bare):  # 容器启动时建的空仓库不算
+                raise StarterError(f"{bare} 里已经有内容，不敢往里推：用 CANON_BARE_REPO 换一个位置")
             _connect_remote(root, bare)
             lines.append(f"已配上远端 {bare}")
-        _mark(root)
+        mark(root)
     except GitError as exc:
         raise StarterError(str(exc)) from exc
     return lines

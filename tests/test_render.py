@@ -168,3 +168,32 @@ def test_render_document_renders_the_whole_mini_kb_doc(indexed_mini):
     assert 'class="unverified"' in out
     assert "内联里的不算" not in out.replace("<code>[[内联里的不算]]</code>", "")
     assert "wikilink" in out
+
+
+def test_reference_links_find_definitions_in_another_section(indexed_mini):
+    """定义通常集中写在文末，用它的地方在前面的小节里——包括标灰的「待确认」。"""
+    conn, _ = indexed_mini
+    body = (
+        "# 标题\n\n参见 [接口规范][api]、[部署]、[表][tab] 与 [没定义][nope]。\n\n"
+        "## 待确认\n\n![图][pic]\n\n"
+        "## 参考\n\n[api]: https://example.com/api \"规范\"\n[部署]: https://example.com/deploy\n"
+        "[tab]: /program/databases/crm-库表结构.md\n[pic]: https://example.com/a.png\n[api]: https://example.com/again\n"
+    )
+    out = render_document(body, _r(conn))
+    assert '<a href="https://example.com/api" title="规范">接口规范</a>' in out
+    assert '<a href="https://example.com/deploy">部署</a>' in out
+    assert ">表</a>" in out and "/doc/crm-" in out
+    assert '<img src="https://example.com/a.png" alt="图"' in out
+    assert "[没定义][nope]" in out, "没有定义的照旧是普通文字"
+    assert "again" not in out, "同名定义以先出现的为准"
+
+
+def test_reference_definitions_inside_a_code_fence_do_not_count():
+    out = render_document("见 [甲][a]\n\n## 示例\n\n```\n[a]: https://example.com\n```\n")
+    assert "[甲][a]" in out and "<a " not in out
+
+
+def test_a_nested_fence_is_rendered_as_one_code_block():
+    out = render_document("# 甲\n\n````md\n```bash\n# 安装依赖\n```\n````\n\n## 乙\n")
+    assert out.count("<pre>") == 1 and "<h1 id=\"安装依赖\">" not in out
+    assert "```bash\n# 安装依赖\n```" in out

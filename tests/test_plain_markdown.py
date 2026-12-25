@@ -18,7 +18,7 @@ from canon.parse.render import DbResolver, render_document
 from canon.query.docs import get_doc, recently_updated, uses_evidence
 from canon.query.health import broken_links, stale_docs
 from canon.writeback.gates import GateItem, run_changeset_gates
-from canon.writeback.linkrewrite import rewrite_wikilinks
+from canon.writeback.linkrewrite import rebase_links, rewrite_wikilinks
 
 BOSS = viewer_for("boss", ["admin"], write_allowed=True)
 FILES = {
@@ -154,6 +154,68 @@ def test_moving_a_document_rewrites_plain_links():
         "[b](/guides/%E6%96%B0%20%E5%90%8D.md \"t\") [c](other.md) [[新 名]]\n"
     )
     assert [ln.target for ln in extract_relative_links(new, "api/x.md")] == ["guides/新 名.md", "guides/新 名.md", "api/other.md"]
+
+
+#: 引用式写法：地址集中写在文末。第一条紧跟在一段文字后面，按 Markdown 的规矩还是那段文字，不是定义
+DEFINED = """# 步骤
+
+照 [部署][dep] 做，结构见 ![图][pic]。
+[不是定义]: ../docs/gone.md
+
+`[示例]: ../docs/gone.md`
+
+```
+[示例]: ../docs/gone.md
+```
+
+[dep]: ../docs/old.md#上线 "部署"
+[pic]: <img/a b.png>
+[站外]: https://example.com/a.md
+[^1]: 数据来自2.0版的统计
+
+- [列表里]: old.md
+"""
+
+
+def test_reference_definitions_are_links():
+    found = [(ln.target, ln.section, ln.alias, ln.form, ln.line) for ln in extract_relative_links(DEFINED, "api/x.md")]
+    assert found == [
+        ("docs/old.md", "上线", "dep", "rel", 11), ("api/img/a b.png", None, "pic", "rel", 12), ("api/old.md", None, "列表里", "rel", 16),
+    ], "脚注后面是一句话，不是地址"
+
+
+def test_an_image_defined_at_the_end_is_shown_and_counts_as_a_link(plain):
+    conn, root = plain
+    (root / "docs/guide.md").write_text("# 指南\n\n![图][i] 与 [首页][h]\n\n[i]: img/only.png\n[h]: ../README.md\n", encoding="utf-8")
+    (root / "docs/img/only.png").write_bytes(b"png")
+    Indexer(conn).full_rebuild(root)
+    page = _html(conn, "docs/guide.md", Viewer("r", ("r",), scopes=(("r", (("docs", True),)),)))
+    assert 'src="/asset/docs/img/only.png"' in page, "只有这种写法引用它的图，也要取得到"
+    move = GateItem(op="move", basename="README", path="README.md", new_path="总览.md")
+    assert "[[guide]]" in _gate(conn, move, "inbound_links").message
+    assert [b.target_raw for b in broken_links(conn)] == ["docs/nope.md"]
+
+
+def test_gates_check_reference_definitions(plain):
+    conn, _ = plain
+    page = GateItem(op="create", basename="new", path="docs/new.md", content="# 新\n\n[a][1]\n\n[1]: gone.md\n")
+    said = _gate(conn, page, "links_resolve")
+    assert not said.ok and "docs/gone.md" in said.message
+
+
+def test_moving_a_document_rewrites_reference_definitions():
+    new, n = rewrite_wikilinks(DEFINED, "old", new_path="guides/新.md", src_path="api/x.md", old_path="docs/old.md")
+    assert n == 1
+    assert new == DEFINED.replace("[dep]: ../docs/old.md#上线", "[dep]: ../guides/%E6%96%B0.md#上线")
+
+
+def test_a_moved_document_keeps_its_own_reference_definitions():
+    there = {"docs/old.md", "api/img/a b.png"}
+    new, n = rebase_links(DEFINED, old_path="api/x.md", new_path="guides/deep/x.md", exists=there.__contains__)
+    assert n == 2, "本来就断着的那条不动"
+    assert new == DEFINED.replace("[dep]: ../docs/old.md", "[dep]: ../../docs/old.md").replace(
+        "<img/a b.png>", "<../../api/img/a b.png>"
+    )
 
 
 def test_renaming_through_a_proposal_updates_plain_backlinks(wb):

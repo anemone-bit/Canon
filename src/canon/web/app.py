@@ -27,6 +27,7 @@ from canon.web.api.session import router as api_session_router
 from canon.web.api.skills import router as api_skills_router
 from canon.web.api.tokens import router as api_tokens_router
 from canon.web.git_http import make_git_app
+from canon.web.middleware import Compress, SafeHeaders
 from canon.web.probes import router as probes_router
 from canon.web.spa import HashedStatic, mount_spa
 
@@ -69,6 +70,8 @@ def create_app(settings: Settings | None = None, viewer: Viewer | None = None) -
         openapi_url="/api/openapi.json",
         lifespan=lifespan,
     )
+    app.add_middleware(Compress)
+    app.add_middleware(SafeHeaders)
     app.state.settings = settings or Settings.from_env()
     app.state.mcp_error = mcp_error
     if viewer is not None:

@@ -1,6 +1,7 @@
 """``canon writeback repair``：线上工作副本出了状况，由管理员看过再决定怎么收。
 
-**默认只报告，什么都不动。** 两个显式开关：
+**默认只报告。** 唯一会自己动手的是删掉残留的 ``.git/index.lock``：git 写到一半被强杀留下的，不删谁都写不了，
+里面也没有要留的东西。放了够久、不可能还有 git 占着才删。内容的去留看两个显式开关：
 
 - ``--discard-uncommitted``：丢掉工作区里没提交的改动（含未跟踪文件、停在中间的 merge / rebase）；
 - ``--discard-unpushed``：丢掉还没推到远端的本地提交（工作副本回到远端的样子）。
@@ -10,6 +11,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,12 +29,22 @@ _ABORT = (
     ("CHERRY_PICK_HEAD", ("cherry-pick", "--abort")),
     ("REVERT_HEAD", ("revert", "--abort")),
 )
+#: ``index.lock`` 放了这么久（秒）就算残留：git 改 index 只要几秒，大库也用不了几分钟
+STALE_LOCK_AGE = 600
 
 
 @dataclass(slots=True)
 class RepairReport:
     lines: list[str] = field(default_factory=list)
     ready: bool = False
+
+
+def _lock_age(gd: Path) -> float | None:
+    """``index.lock`` 是多久以前留下的（秒）；没有回 None。"""
+    try:
+        return time.time() - (gd / readiness.INDEX_LOCK).stat().st_mtime
+    except FileNotFoundError:
+        return None
 
 
 def repair(
@@ -53,6 +65,17 @@ def repair(
             lines.append(f"未就绪：{result.reason}")
             lines.append("这不是 writeback repair 能修的：先把 CANON_KB_ROOT 指向线上工作副本")
             return report
+        lock_age = _lock_age(gd)
+        if lock_age is not None and lock_age < STALE_LOCK_AGE:
+            lines.append(
+                f".git/{readiness.INDEX_LOCK} 刚出现不久，可能还有 git 在用，先不动它；"
+                f"过 {STALE_LOCK_AGE // 60} 分钟还在的话，再运行一次 canon writeback repair 就会删掉"
+            )
+            readiness.evaluate(conn, settings)
+            return report
+        if lock_age is not None:
+            (gd / readiness.INDEX_LOCK).unlink()
+            lines.append(f"已删除残留的 .git/{readiness.INDEX_LOCK}（{lock_age / 60:.0f} 分钟前写到一半被中断留下的）")
         stuck = [m for m, _ in _ABORT if (gd / m).exists()]
         dirty = [l for l in git_run(root, "status", "--porcelain").stdout.splitlines() if l.strip()]
         has_upstream = (
@@ -103,11 +126,13 @@ def repair(
             )
         if changed:
             sync_mod.reindex(conn, root, head_sha(root))
+        if changed or lock_age is not None:
             audit.record(
                 conn,
                 actor="cli",
                 action="writeback_repair",
                 detail={
+                    "removed_index_lock": lock_age is not None,
                     "stuck": stuck,
                     "discarded_uncommitted": len(dirty) if discard_uncommitted else 0,
                     "discarded_unpushed": len(unpushed) if discard_unpushed else 0,

@@ -564,22 +564,24 @@ def test_a_cut_after_the_stop_does_not_spoil_a_finished_answer(kind):
 
 @pytest.mark.parametrize("kind", KINDS)
 def test_the_timer_is_cancelled_on_every_way_out(kind):
-    before = threading.active_count()
+    # 只数计时器线程：同进程里别的用例留下的线程随时会退出，数总数会误报
+    timers = lambda: sum(isinstance(t, threading.Timer) for t in threading.enumerate())
+    before = timers()
     done = _Done([_say(kind, "好"), _say(kind, "", finish=True)])
     assert list(_ask(_with_stream(kind, done), timeout=30.0))[-1] == Stop("end_turn")        # 正常放完
-    assert threading.active_count() == before
+    assert timers() == before
 
     class Boom(_Done):
         def __next__(self):
             raise ConnectionError("网关 502")
     with pytest.raises(ProviderError, match="502"):                                           # 中途抛错
         list(_ask(_with_stream(kind, Boom([])), timeout=30.0))
-    assert threading.active_count() == before
+    assert timers() == before
 
     gen = _ask(_with_stream(kind, _Done([_say(kind, "甲"), _say(kind, "乙")])), timeout=30.0)  # 调用方不要了
     next(gen)
     gen.close()
-    assert threading.active_count() == before
+    assert timers() == before
 
 
 @pytest.mark.parametrize("kind", KINDS)

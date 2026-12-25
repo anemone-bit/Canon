@@ -1,4 +1,5 @@
 import datetime
+import time
 
 from canon.parse.frontmatter import (
     Frontmatter,
@@ -95,3 +96,12 @@ def test_evidence_category_strips_the_dash_tail():
         == "实库提取(自动)"
     )
     assert evidence_category(None) is None
+
+
+def test_fallback_parser_is_not_slowed_down_by_a_wide_gap():
+    """值中间一大片空格、整块又不是合法 YAML：回退解析照样取得到，也不能慢得离谱。"""
+    started = time.monotonic()
+    fm, _ = parse_frontmatter(f"---\narea: -\ntitle: 甲{' ' * 100_000}乙  \n---\n正文\n")
+    assert fm.error is not None
+    assert fm.data["title"] == f"甲{' ' * 100_000}乙"
+    assert time.monotonic() - started < 10

@@ -10,6 +10,9 @@ const push = vi.hoisted(() => vi.fn())
 vi.mock('vue-router', () => ({
   useRoute: () => route,
   useRouter: () => ({ push }),
+  // 离开前的确认在 ProposeView.leave.spec.ts 里用真路由测
+  onBeforeRouteLeave: () => {},
+  onBeforeRouteUpdate: () => {},
 }))
 
 const propose = vi.hoisted(() => vi.fn())
@@ -193,6 +196,8 @@ describe('改内容与新建：直接保存', () => {
     })
     expect(propose.mock.calls[0][0].rationale).not.toBe('')
     expect(propose.mock.calls[0][0].evidence).toHaveLength(1)
+    // 直接执行的已经落库：侧栏清单跟着变
+    expect(nav).toHaveBeenCalledOnce()
   })
 
   it('从某个目录新建：落点选好，必填字段写好（日期是今天）；没动过正文时换分区跟着换', async () => {
@@ -298,6 +303,8 @@ describe('提案表单', () => {
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(propose.mock.calls[0][0]).toMatchObject({ kind: 'delete', rewrite_links: false })
+    // 还在等人审，库里没变
+    expect(nav).not.toHaveBeenCalled()
     expect(push).toHaveBeenCalledWith({ name: 'my-proposal', params: { id: '22' } })
   })
 

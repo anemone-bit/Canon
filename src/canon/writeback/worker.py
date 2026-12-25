@@ -32,7 +32,7 @@ from typing import Any
 from canon import notify
 from canon.core import appconfig, audit
 from canon.core.db import connect, get_meta, init_schema, set_meta
-from canon.indexing.gitsync import GitError, rev_count
+from canon.indexing.gitsync import GitError, git_run, rev_count
 from canon.notify import alerts, collect, deliver, digest
 from canon.writeback import contributions, engine, proposals, publish, readiness, triage
 from canon.writeback import sync as sync_mod
@@ -176,13 +176,14 @@ class Worker:
             set_meta(self.conn, alerts.META_UNPUSHED, value)
 
     def _settle(self, *, pushed_now: bool = False) -> list[int]:
-        """全都推上去之后：「已通过待推送」且记了 commit 的提案，按 ``Proposal:`` 署名找回 sha 标 merged。
+        """全都推上去之后：「已通过待推送」的提案，按 ``Proposal:`` 署名找回 sha 标 merged。没记下 commit 的
+        （落库了、状态没写进数据库）也找，但要过 ``_landed_since`` 那一关。
 
         找不到署名的（那次提交被 ``writeback repair --discard-unpushed`` 丢了）不动——留给审核台的「重推」，
         它会整条再落一次（``retry_push``），绝不凭旧 sha 标 merged。
         """
         done: list[int] = []
-        rows = [p for p in proposals.list_proposals(self.conn, status="approved_pending_push", limit=500) if p.commit_sha]
+        rows = proposals.list_proposals(self.conn, status="approved_pending_push", limit=500)
         if pushed_now:
             # 落库进行中被驳回、随后推送又失败的提案停在 rejected、本地却有一个
             # 没推出去的 commit；这一轮真的推上去之后，把它们按 git 里的事实对账成 merged
@@ -192,7 +193,7 @@ class Worker:
                 sha = publish.find_landed_commit(self.conn, self.settings, p)
             except GitError:
                 continue  # 问不出来 ≠ 没有：这条不动，下一轮再问
-            if sha is None:
+            if sha is None or not (p.commit_sha or self._landed_since(p, sha)):
                 continue
             merged = proposals.mark_merged(self.conn, p.id, sha)
             if publish._note_if_skipped(self.conn, p.id, merged, "merged"):
@@ -209,6 +210,15 @@ class Worker:
                 )
                 done.append(p.id)
         return done
+
+    def _landed_since(self, p: proposals.Proposal, sha: str) -> bool:
+        """只凭署名找到的 commit 算不算这条落的：要已经推上去（落库做到一半的还可能撤回），还要是提案提交之后
+        才有的（换过索引库，编号会重复，同号的旧提交不算）。"""
+
+        def ancestor(of: str) -> int:
+            return git_run(Path(self.settings.kb_root), "merge-base", "--is-ancestor", sha, of).returncode
+
+        return bool(p.base_commit) and ancestor(p.base_commit) == 1 and ancestor("@{u}") == 0
 
     def expire_claims(self) -> int:
         return contributions.expire_claims(self.conn)

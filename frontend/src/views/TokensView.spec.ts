@@ -222,3 +222,37 @@ describe('可写 token', () => {
     expect((w.get('input[aria-label="备注"]').element as HTMLInputElement).value).toBe('写库用')
   })
 })
+
+describe('复制', () => {
+  it('http 站点上没有剪贴板接口：token 和 MCP 配置都照样能复制', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    const copied: string[] = []
+    document.execCommand = vi.fn(() => {
+      copied.push((document.querySelector('body > textarea') as HTMLTextAreaElement).value)
+      return true
+    })
+    myTokens.mockResolvedValue(tokens(0))
+    issueMyToken.mockResolvedValue({ ...tokens(1), secret: 'canon_live_secret' })
+    const w = await mountView()
+    await w.findAll('button').find((b) => b.text() === '签发')!.trigger('click')
+    await flushPromises()
+    for (const b of w.findAll('.secret .row button')) await b.trigger('click')
+    await flushPromises()
+    expect(copied[0]).toBe('canon_live_secret')
+    expect(copied[1]).toContain('Bearer canon_live_secret')
+    expect(useToast().items.map((t) => t.tone)).toEqual(['ok', 'ok'])
+  })
+
+  it('真的复制不了：说清楚让人手动选，不假装成功', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    document.execCommand = vi.fn(() => false)
+    myTokens.mockResolvedValue(tokens(0))
+    issueMyToken.mockResolvedValue({ ...tokens(1), secret: 'canon_live_secret' })
+    const w = await mountView()
+    await w.findAll('button').find((b) => b.text() === '签发')!.trigger('click')
+    await flushPromises()
+    await w.get('.secret .row button').trigger('click')
+    await flushPromises()
+    expect(useToast().items.map((t) => [t.text, t.tone])).toEqual([['浏览器不让复制，手动选中吧', 'warn']])
+  })
+})

@@ -52,16 +52,21 @@ function collapseAll() {
   openFolders.value = new Set()
 }
 
+/** 当前页面在哪个目录：目录页看路径，文档页到清单里反查。 */
+const here = computed(() => {
+  const path = typeof route.params.path === 'string' ? route.params.path : null
+  const basename = typeof route.params.basename === 'string' ? route.params.basename : null
+  const hit = basename ? nav.docs.find((d) => d.basename === basename) : undefined
+  return path ?? hit?.dir ?? null
+})
+
 /**
  * 跟着当前页面把沿途目录摊开。
  *
  * 全量文档在手，`/doc/:basename` 也能反查到它的 `dir`，一路开到底。
  */
 function follow() {
-  const path = typeof route.params.path === 'string' ? route.params.path : null
-  const basename = typeof route.params.basename === 'string' ? route.params.basename : null
-  const hit = basename ? nav.docs.find((d) => d.basename === basename) : undefined
-  const dir = path ?? hit?.dir ?? null
+  const dir = here.value
   if (!dir || dir === '.') return
   const next = new Set(openFolders.value)
   const parts = dir.split('/')
@@ -74,7 +79,8 @@ onMounted(async () => {
   follow()
 })
 watch(() => route.fullPath, follow)
-watch(() => nav.docs.length, follow)
+// 清单到了、或者正看着的这篇被移走了。别处的增减不算：自己收起来的目录不该又被摊开。
+watch(here, follow)
 
 /** 过滤命中时把沿途的文件夹自动摊开，否则还得一层层点下去才看得到。 */
 watch(needle, (key) => {

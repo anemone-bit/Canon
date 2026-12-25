@@ -29,6 +29,7 @@ vi.mock('../api', async () => {
   }
 })
 
+import { useNav } from '../stores/nav'
 import NavSidebar from './NavSidebar.vue'
 
 /**
@@ -100,6 +101,33 @@ describe('NavSidebar：只有一棵目录树（私有区已移除）', () => {
       .findAllComponents(RouterLinkStub)
       .filter((l) => String(l.props('to')).startsWith('/dir/'))
     expect(dirLinks.map((l) => l.props('to'))).toEqual(['/dir/llm', '/dir/notes'])
+  })
+})
+
+describe('NavSidebar：清单在后台重取之后', () => {
+  const names = (w: ReturnType<typeof mountSidebar>) => w.findAll('.folder .name').map((n) => n.text())
+
+  it('正看着的这篇被移走：树跟着换，新位置沿途摊开（总篇数没变也认）', async () => {
+    routeParams.basename = 'crm'
+    const wrapper = mountSidebar()
+    await flushPromises()
+    nav.mockResolvedValue({ docs: [docs[0], { ...docs[1], path: 'archive/2026/crm.md', dir: 'archive/2026' }] })
+    await useNav().refresh()
+    await flushPromises()
+    expect(names(wrapper)).toEqual(['archive', '2026', 'notes'])
+    expect(wrapper.text()).toContain('crm 服务档案')
+  })
+
+  it('别处多了一篇：自己收起来的目录不会又被摊开', async () => {
+    routeParams.basename = 'crm'
+    const wrapper = mountSidebar()
+    await flushPromises()
+    await wrapper.get('button[aria-label="全部收起"]').trigger('click')
+    expect(names(wrapper)).toEqual(['llm', 'notes'])
+    nav.mockResolvedValue({ docs: [...docs, { ...docs[0], path: 'notes/b.md', basename: 'b', title: '新的一篇' }] })
+    await useNav().refresh()
+    await flushPromises()
+    expect(names(wrapper)).toEqual(['llm', 'notes'])
   })
 })
 

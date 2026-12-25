@@ -185,7 +185,7 @@ def test_incremental_rolls_back_and_keeps_the_old_commit_on_failure(conn, kb_rep
     def boom(*a, **kw):
         raise RuntimeError("炸")
 
-    monkeypatch.setattr(indexer_mod, "rebuild_links", boom)
+    monkeypatch.setattr(indexer_mod, "store_links", boom)
     with pytest.raises(RuntimeError):
         ix.incremental(kb_repo, old, head_sha(kb_repo))
     assert get_meta(conn, "commit_sha") == old

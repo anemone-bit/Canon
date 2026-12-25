@@ -1,17 +1,20 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick, watch } from 'vue'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { SseEvent } from '../lib/sse'
 
 // 脚本里放 Promise 就是一道闸：流走到这里停住，等测试放行
 const script: (SseEvent | Promise<void>)[] = []
+/** 每次发给服务端的请求体 */
+const sent = vi.hoisted(() => [] as { messages: { role: string; content?: string }[] }[])
 
 vi.mock('../lib/sse', async () => {
   const actual = await vi.importActual<typeof import('../lib/sse')>('../lib/sse')
   return {
     ...actual,
-    streamSse: async function* (_url: string, _body: unknown, { signal }: { signal?: AbortSignal } = {}) {
+    streamSse: async function* (_url: string, body: unknown, { signal }: { signal?: AbortSignal } = {}) {
+      sent.push(body as (typeof sent)[number])
       for (const event of script) {
         if (event instanceof Promise) {
           // 闸门也要认中止信号，这样 stop() / discardLive() 的中止路径是真的走过
@@ -29,14 +32,19 @@ vi.mock('../lib/sse', async () => {
   }
 })
 
+import { setUnauthorizedHandler } from '../api'
 import { ChatStore } from '../lib/chatStore'
+import { SseError } from '../lib/sse'
 import { useAgent } from './agent'
+import { forgetUser } from './forgetUser'
 import { useSession } from './session'
+import { useToast } from './toast'
 
 beforeEach(() => {
   setActivePinia(createPinia())
   localStorage.clear()
   script.length = 0
+  sent.length = 0
   useSession().session = {
     user_id: 'henry',
     roles: ['admin'],
@@ -61,6 +69,16 @@ function countRenders(read: () => unknown) {
     stop,
   }
 }
+
+/** 造一道闸：await 它的流会停住，直到 open() 被调用。 */
+function gate() {
+  let open!: () => void
+  const promise = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { promise, open }
+}
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('问答 store', () => {
   it('每来一片文本都要触发一次重渲染，不能等流结束才一起出来', async () => {
@@ -227,16 +245,54 @@ describe('问答 store', () => {
   })
 })
 
+describe('服务端一次收不下的', () => {
+  const history = () => new ChatStore('henry').list()
+
+  it('对话太长：前面的不发，在这条回答上说一句；页面上、历史里都还在', async () => {
+    script.push({ event: 'text', data: { delta: '好' } }, { event: 'done', data: { stop: 'end_turn', steps: 0 } })
+    const agent = useAgent()
+    agent.load()
+    for (let i = 0; i < 150; i += 1) {
+      agent.conversation!.messages.push({ role: 'user', content: `问${i}` }, { role: 'assistant', content: `答${i}` })
+    }
+    await agent.send('接着问')
+    expect(sent[0].messages.length).toBeLessThanOrEqual(200)
+    expect(sent[0].messages[0].role).toBe('user')
+    expect(sent[0].messages.at(-1)?.content).toBe('接着问')
+    expect(agent.messages.at(-1)).toMatchObject({ content: '好', trimmed: true })
+    expect(agent.messages).toHaveLength(302)
+    expect(history()[0].messages).toHaveLength(302)
+  })
+
+  it('发得下的：不挂这个标记', async () => {
+    script.push({ event: 'done', data: { stop: 'end_turn', steps: 0 } })
+    const agent = useAgent()
+    agent.load()
+    await agent.send('问一句')
+    expect(agent.messages[1].trimmed).toBeUndefined()
+  })
+
+  it('这一条自己就太长：不发、不存进会话，说清楚限多少、有多少', async () => {
+    const agent = useAgent()
+    agent.load()
+    await agent.send('长'.repeat(20_001))
+    expect(sent).toEqual([])
+    expect(agent.messages).toEqual([])
+    expect(history()).toEqual([])
+    expect(agent.streaming).toBe(false)
+    expect(useToast().items.map((t) => t.text)).toEqual(['一条最多 20,000 字，这条有 20,001 字，缩短后再发。'])
+  })
+
+  it('正好 20,000 字：照发', async () => {
+    script.push({ event: 'done', data: { stop: 'end_turn', steps: 0 } })
+    const agent = useAgent()
+    agent.load()
+    await agent.send('长'.repeat(20_000))
+    expect(sent).toHaveLength(1)
+  })
+})
+
 describe('回答途中切换会话', () => {
-  /** 造一道闸：await 它的流会停住，直到 open() 被调用。 */
-  function gate() {
-    let open!: () => void
-    const promise = new Promise<void>((resolve) => {
-      open = resolve
-    })
-    return { promise, open }
-  }
-  const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
   const stored = () => new ChatStore('henry').list()
 
   it('切走后流式结果照样存回它自己那段，被切去的那段不受牵连', async () => {
@@ -414,5 +470,54 @@ describe('回答途中切换会话', () => {
     expect(stored().find((c) => c.id === aId)!.title).toBe('新标题')
     agent.select(aId)
     expect(agent.conversation!.title).toBe('新标题')
+  })
+})
+
+describe('问答时会话没了', () => {
+  afterEach(() => {
+    setUnauthorizedHandler(() => {})
+    vi.unstubAllGlobals()
+  })
+
+  it('流回 401：走全局那条会话过期的路，这一问带着原因留在自己的历史里', async () => {
+    vi.stubGlobal('fetch', async () => new Response('{"detail":"需要登录"}', {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    }))
+    const expired = vi.fn(() => forgetUser())
+    setUnauthorizedHandler(expired)
+    const refused = Promise.reject(new SseError(401, '需要登录'))
+    refused.catch(() => {})
+    script.push(refused)
+
+    const agent = useAgent()
+    agent.load()
+    await agent.send('问一句')
+
+    expect(expired).toHaveBeenCalledOnce()
+    expect(useSession().session).toBeNull()
+    expect(agent.conversation).toBeNull()
+    expect(agent.streaming).toBe(false)
+    const [kept] = new ChatStore('henry').list()
+    expect(kept.messages.map((m) => m.content)).toEqual(['问一句', ''])
+    expect(kept.messages[1].pending).toBe(false)
+    expect(kept.messages[1].fallback).toMatchObject({ reason: '登录已过期', transport: true })
+  })
+
+  it('流到一半会话被别的请求发现过期：停下来，已经答出来的部分存好，不会一直显示在生成', async () => {
+    const g = gate()
+    script.push({ event: 'text', data: { delta: '前半' } }, g.promise, { event: 'text', data: { delta: '后半' } })
+    const agent = useAgent()
+    agent.load()
+    const sending = agent.send('问一句')
+    await flush()
+    forgetUser()
+    await sending
+
+    const [kept] = new ChatStore('henry').list()
+    expect(kept.messages[1]).toMatchObject({ content: '前半', pending: false })
+    expect(agent.conversation).toBeNull()
+    expect(agent.history).toEqual([])
+    expect(agent.streaming).toBe(false)
   })
 })

@@ -15,14 +15,19 @@ import datetime
 import hashlib
 import secrets
 import sqlite3
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError, VerificationError
 
-from canon.core.audit import CST, now_iso
+from canon.core.audit import CST, best_effort, now_iso
 
 _hasher = PasswordHasher()
+#: 整个进程同时最多算几个 argon2。算一次要 64 MiB（默认参数），端点又跑在 40 条线程的池子里：
+#: 不设上限，一波没登录的请求就能让内存涨出 2 GB。多出来的排队等，一个也就几十毫秒。
+_hashing = threading.BoundedSemaphore(4)
 
 SESSION_DAYS = 14
 TOKEN_BYTES = 32
@@ -43,14 +48,21 @@ class Principal:
 
 
 def hash_password(password: str) -> str:
-    return _hasher.hash(password)
+    with _hashing:
+        return _hasher.hash(password)
 
 
-def verify_password(password_hash: str, password: str) -> bool:
-    try:
-        return _hasher.verify(password_hash, password)
-    except (VerifyMismatchError, VerificationError, Exception):  # noqa: B014
-        return False
+def verify_password(password_hash: str | None, password: str) -> bool:
+    """``password_hash`` 传 ``None`` 是「没有可比的」（账号不存在、停用、没有密码）：照样算一次再回 False。
+    算哈希和验哈希一样贵，不算就是秒回，掐表就能问出哪些用户名是真的。"""
+    with _hashing:
+        try:
+            if password_hash is None:
+                _hasher.hash(password)
+                return False
+            return _hasher.verify(password_hash, password)
+        except (VerifyMismatchError, VerificationError, Exception):  # noqa: B014
+            return False
 
 
 def new_token() -> tuple[str, str]:
@@ -141,6 +153,47 @@ def revoke_all_sessions(conn: sqlite3.Connection, username: str) -> None:
     conn.execute("DELETE FROM session WHERE username = ?", (username,))
 
 
+# ── 试一次密码 ──────────────────────────────────
+
+
+class TooManyAttempts(Exception):
+    """窗口内的失败已到上限，这一次不验。"""
+
+
+#: 护着下面两本失败账，以及「谁正在验」：（哪本账, 用户名）
+_turn = threading.Condition()
+_verifying: set[tuple[str, str]] = set()
+
+
+def _attempt[T](
+    book: str,
+    username: str,
+    verify: Callable[[], T | None],
+    locked: Callable[[str], bool],
+    note_failure: Callable[[str], None],
+) -> T | None:
+    """「看锁没锁 → 验 → 没过（``verify`` 回 ``None``）记一次失败」当一件事做：同一本账里同一个用户名排队，一次只验一个。
+
+    分成几步各做各的，同一刻到的几十个请求都会看到「还没锁」，一波就能试几十个密码。
+    排队，而不是先占名额、占满就拒：正在验的那几次可能都是对的，没人输错就不该有人被锁。
+    """
+    key = (book, username)
+    with _turn:
+        _turn.wait_for(lambda: key not in _verifying)
+        if locked(username):
+            raise TooManyAttempts
+        _verifying.add(key)
+    try:
+        found = verify()
+        if found is None:
+            note_failure(username)
+        return found
+    finally:
+        with _turn:
+            _verifying.discard(key)
+            _turn.notify_all()
+
+
 # ── 自助改密的旧密码试错限流 ──
 # 进程内存计数：服务是单进程的，没有跨进程一致性问题。
 # 只按用户名计、不按 IP：内部库常整层 NAT，按 IP 会把一起办公的人锁在一起；
@@ -162,8 +215,14 @@ def note_password_failure(username: str, *, now: datetime.datetime | None = None
     _password_failures.setdefault(username, []).append(_now(now))
 
 
+def password_attempt[T](username: str, verify: Callable[[], T | None]) -> T | None:
+    """已登录的人验自己的密码（自助改密、绑定 Lark）都走这里；锁住了抛 ``TooManyAttempts``。对了不清账，由调用方清。"""
+    return _attempt("password", username, verify, password_locked, note_password_failure)
+
+
 def clear_password_failures(username: str) -> None:
-    _password_failures.pop(username, None)
+    with _turn:
+        _password_failures.pop(username, None)
 
 
 # ── 登录口的试错限流 ──────────────────────────────────
@@ -188,18 +247,25 @@ def login_locked(username: str, *, now: datetime.datetime | None = None) -> bool
 
 def note_login_failure(username: str, *, now: datetime.datetime | None = None) -> None:
     at = _now(now)
-    if len(_login_failures) >= _LOGIN_FAILURE_NAMES:
-        for name in [
-            n
-            for n, times in _login_failures.items()
-            if not any(at - t < _PASSWORD_FAILURE_WINDOW for t in times)
-        ]:
-            del _login_failures[name]
-    _login_failures.setdefault(username, []).append(at)
+    with _turn:  # 扫账本时别的线程不能往里加减
+        if len(_login_failures) >= _LOGIN_FAILURE_NAMES:
+            for name in [
+                n
+                for n, times in _login_failures.items()
+                if not any(at - t < _PASSWORD_FAILURE_WINDOW for t in times)
+            ]:
+                del _login_failures[name]
+        _login_failures.setdefault(username, []).append(at)
 
 
 def clear_login_failures(username: str) -> None:
-    _login_failures.pop(username, None)
+    with _turn:
+        _login_failures.pop(username, None)
+
+
+def login_attempt[T](username: str, verify: Callable[[], T | None]) -> T | None:
+    """登录口（与「改用老账号」）验密码都走这里；锁住了抛 ``TooManyAttempts``。对了不清账，由调用方清。"""
+    return _attempt("login", username, verify, login_locked, note_login_failure)
 
 
 def purge_expired_sessions(
@@ -277,8 +343,8 @@ def _touch_last_used(
 ) -> None:
     """记一笔「刚用过」。离上一笔不到 ``LAST_USED_EVERY`` 不记；库正忙写不进去也不记。
 
-    认证本身是只读的事，不能因为这一笔流水写不进去（重建索引正占着写锁）就让请求失败——
-    时间下次再记。只吞「库忙」这一类（``OperationalError``），别的错照抛。
+    认证本身是只读的事，不能因为这一笔流水写不进去（重建索引正占着写锁）就让请求失败，也不能为它等满
+    连接默认的 5 秒——``best_effort`` 很快放弃，时间下次再记。只吞「库忙」这一类，别的错照抛。
     """
     at = _now(now)
     if recorded:
@@ -291,12 +357,12 @@ def _touch_last_used(
                 last = last.replace(tzinfo=at.tzinfo)
             if at - last < LAST_USED_EVERY:
                 return
-    try:
-        conn.execute(
+    best_effort(
+        conn,
+        lambda: conn.execute(
             "UPDATE api_token SET last_used = ? WHERE token_hash = ?", (now_iso(now), digest)
-        )
-    except sqlite3.OperationalError:
-        pass
+        ),
+    )
 
 
 def resolve_api_token(

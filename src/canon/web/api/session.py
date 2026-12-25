@@ -231,7 +231,11 @@ def open_session(
     ip = request.client.host if request.client else None
     # 试错限流：先看锁没锁，再验密码——锁住期间连对的密码也不放，不然猜中的那一次照样进得来。
     # 只按用户名计（与自助改密同一个考虑：办公网整层 NAT，按 IP 会把一起办公的人锁在一起）。
-    if identity_auth.login_locked(creds.username):
+    try:
+        user = identity_auth.login_attempt(
+            creds.username, lambda: authenticate(conn, creds.username, creds.password)
+        )
+    except identity_auth.TooManyAttempts:
         audit.record(
             conn, actor=creds.username or "?", action="login_failed",
             detail={"ip": ip, "locked": True},
@@ -240,10 +244,8 @@ def open_session(
             user=creds.username, ip=ip, channel="网页", what="登录", status=usage.REFUSED,
             detail={"原因": "试错太多，暂时锁定"},
         )
-        raise HTTPException(status_code=429, detail=LOGIN_LOCKED)
-    user = authenticate(conn, creds.username, creds.password)
+        raise HTTPException(status_code=429, detail=LOGIN_LOCKED) from None
     if user is None:
-        identity_auth.note_login_failure(creds.username)
         audit.record(
             conn, actor=creds.username or "?", action="login_failed", detail={"ip": ip}
         )
@@ -293,15 +295,18 @@ def change_my_password(
             detail={"reason": "改密码要网页登录：token 是给工具用的，不是给浏览器里的你用的"},
         )
     username = principal.username
-    if identity_auth.password_locked(username):
+    try:
+        verified = identity_auth.password_attempt(
+            username, lambda: authenticate(conn, username, body.old_password)
+        )
+    except identity_auth.TooManyAttempts:
         raise HTTPException(
             status_code=429,
             detail={"reason": "旧密码试错太多次了，10 分钟后再试"},
-        )
-    if authenticate(conn, username, body.old_password) is None:
+        ) from None
+    if verified is None:
         # 旧密码错用 403 而不是 401：前端的 401 全局处理器会清会话踢回登录页
         # （main.ts），输错一次旧密码不该把人登出。
-        identity_auth.note_password_failure(username)
         raise HTTPException(status_code=403, detail={"reason": "旧密码不对"})
     problem = password_problem(
         body.new_password, old_password=body.old_password, username=username
@@ -430,25 +435,26 @@ def facets(conn: ConnDep, viewer: ApiViewerDep) -> dict[str, Any]:
     """
     seen = {z for z, _ in zone_counts(conn, viewer=viewer)}
     scope = scope_clause(conn, viewer, alias="d")
-    tag_clause, tag_params = scope if scope else ("0", [])
+    seen_clause, seen_params = scope if scope else ("0", [])
     return {
         "zones": [z for z in known_zones(conn, viewer=viewer) if z in seen],
         "scopes": [{"prefix": p, "allow": a} for p, a in viewer.flat_scopes],
-        "services": [s["name"] for s in public_services(conn)],
+        "services": [s["name"] for s in public_services(conn, viewer=viewer)],
         "evidence": [
             r["evidence_cat"]
             for r in conn.execute(
-                "SELECT DISTINCT evidence_cat FROM doc "
-                "WHERE evidence_cat IS NOT NULL AND visibility = 'public' ORDER BY evidence_cat"
+                "SELECT DISTINCT d.evidence_cat FROM doc d "
+                f"WHERE d.evidence_cat IS NOT NULL AND {seen_clause} ORDER BY d.evidence_cat",
+                seen_params,
             )
         ],
         "tags": [
             r["tag"]
             for r in conn.execute(
                 "SELECT dt.tag FROM doc_tag dt JOIN doc d ON d.id = dt.doc "
-                f"WHERE {tag_clause} "
+                f"WHERE {seen_clause} "
                 "GROUP BY dt.tag ORDER BY count(*) DESC, dt.tag LIMIT 50",
-                tag_params,
+                seen_params,
             )
         ],
     }

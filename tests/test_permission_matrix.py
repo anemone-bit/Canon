@@ -129,12 +129,6 @@ def test_every_public_query_function_takes_a_scope_argument():
         "export.export_zip",  # 关键字参数在下面单独断言
         "docs.index_dirs",  # 只回目录清单，不回文档内容
         "docs.scope_clause",  # 它本身就是那道过滤
-        # 只认公共文档；目录墙由三个调用方逐条 viewer.can_see_dir 过，
-        # 下面的 test_structured_tools_never_leak_across_the_wall 盯着。
-        "services.docs_for_service",
-        # 只回服务名、domain 与档案指针，且只认公共文档撑着的服务；服务清单本来就不过
-        # 目录墙（/api/service、/api/facets 现状如此），档案正文由调用方再经 get_doc 过墙。
-        "services.public_services",
         "services.public_service_sql",  # 只拼一段 SQL 条件，不碰库
     }
     for module in (docs, graph, health, search, services, export):
@@ -294,6 +288,107 @@ def test_structured_tools_never_leak_across_the_wall(indexed_mini, role):
                 assert viewer.can_see_dir(row["dir"]), (
                     f"{role}: get_service_facts 漏了 {doc['path']}（{zone_name}）"
                 )
+
+
+# ── 服务：名字、domain、数目也是内容 ─────────────────────────────
+
+HIDDEN_DOMAIN = "没公开的业务域"
+
+
+@pytest.fixture
+def hidden_services(tmp_path, mini_kb):
+    """看不见的目录里放两个服务的档案：一个谁都没提过；另一个的 ``sources`` 点了一篇 product 看得见的文档的名。"""
+    from canon.core.config import Settings
+    from canon.core.db import connect, init_schema
+    from canon.indexing.indexer import Indexer
+
+    kb = tmp_path / "kb"
+    shutil.copytree(mini_kb, kb)
+    front = f"---\ndomain: {HIDDEN_DOMAIN}\nupdated: 2026-08-28\n"
+    services = kb / "llm" / "services"
+    (services / "暗服务.md").write_text(f"{front}---\n\n# 档案\n", encoding="utf-8")
+    (services / "点名服务.md").write_text(
+        f"{front}sources: [crm-业务与数据流转]\n---\n\n# 档案\n", encoding="utf-8"
+    )
+    db = tmp_path / "hidden.db"
+    c = connect(db)
+    init_schema(c)
+    Indexer(c).full_rebuild(kb, commit_sha="deadbeef")
+    yield c, Settings(kb_root=kb, db_path=db)
+    c.close()
+
+
+#: 名字只出现在 product 看不见的文档里的服务：两份档案，和只有一篇排查报告提到的那个
+HIDDEN_SERVICES = {"暗服务", "点名服务", "price-watcher（外部 Go 服务）"}
+
+
+@pytest.mark.parametrize("role", ["admin", "product"])
+def test_a_service_known_only_from_hidden_directories_does_not_exist(hidden_services, role):
+    """服务页、服务数、检索筛选、关系图、工具面、看板：哪个出口都不许说出看不见的目录里的服务。"""
+    from fastapi.testclient import TestClient
+
+    from canon.agent import tools
+    from canon.query.dashboard import overview, top_entities
+    from canon.query.graph import service_graph
+    from canon.web.app import create_app
+
+    conn, settings = hidden_services
+    viewer = viewer_for(f"u-{role}", [role])
+    expected = {"crm"} | (HIDDEN_SERVICES if role == "admin" else set())
+    drawn = expected - {"暗服务"}  # 它名下一篇文档都没有，谁的图上都画不出来
+
+    with TestClient(create_app(settings, viewer=viewer)) as client:
+        listing = client.get("/api/service").json()["services"]
+        assert {s["name"] for s in listing} == expected
+        assert client.get("/api/stats").json()["services"] == len(expected)
+        assert set(client.get("/api/facets").json()["services"]) == expected
+        hubs = client.get("/api/graph/global", params={"service_hubs": True}).json()["elements"]["nodes"]
+        assert {n["data"]["label"] for n in hubs if n["data"]["kind"] == "service"} == drawn
+        for name in HIDDEN_SERVICES:
+            assert client.get(f"/api/service/{name}").status_code == (200 if name in expected else 404)
+        assert (HIDDEN_DOMAIN in client.get("/api/service").text) is (role == "admin")
+
+    assert {s["name"] for s in tools.list_services(conn, viewer)} == expected
+    assert tools.get_index(conn, viewer)["services"] == len(expected)
+    for name in HIDDEN_SERVICES:
+        assert (tools.get_service_facts(conn, viewer, name) is not None) is (name in expected)
+        assert bool(service_graph(conn, name, viewer=viewer).nodes) is (name in drawn)
+    assert overview(conn, viewer=viewer)["services"] == len(expected)
+    assert {e["name"] for e in top_entities(conn, viewer=viewer)["service"]} <= expected
+
+
+@pytest.mark.parametrize("role", ROLES)
+def test_the_evidence_filter_lists_only_values_from_visible_documents(client_factory, indexed_mini, role):
+    """检索页「依据」筛选的取值也来自文档：只在看不见的目录里出现过的取值不许列出来。"""
+    conn, _ = indexed_mini
+    viewer = viewer_for(f"u-{role}", [role])
+    seen = {
+        r["evidence_cat"]
+        for r in conn.execute("SELECT dir, evidence_cat FROM doc WHERE evidence_cat IS NOT NULL")
+        if viewer.can_see_dir(r["dir"])
+    }
+    got = client_factory([role], user_id=f"u-{role}").get("/api/facets").json()["evidence"]
+    assert got == sorted(seen)
+
+
+def test_a_visible_service_does_not_give_away_its_hidden_dossier(hidden_services):
+    """product 看得见 crm 的业务文档、看不见它的档案：domain、有没有档案、有几篇看不见的文档，一样都不说。"""
+    from fastapi.testclient import TestClient
+
+    from canon.agent import tools
+    from canon.web.app import create_app
+
+    conn, settings = hidden_services
+    viewer = viewer_for("petra", ["product"])
+    with TestClient(create_app(settings, viewer=viewer)) as client:
+        (listed,) = client.get("/api/service").json()["services"]
+        detail = client.get("/api/service/crm").json()
+    assert listed == {"name": "crm", "domain": None, "external": True, "docs": 1}
+    assert detail["domain"] is None and detail["external"] is True and detail["profile"] is None
+    facts = tools.get_service_facts(conn, viewer, "crm")
+    assert facts["domain"] is None and facts["external"] is True and facts["profile"] is None
+    (tool_listed,) = tools.list_services(conn, viewer)
+    assert tool_listed == {**listed, "routes": 0, "tables": 0}
 
 
 def test_every_tool_is_covered_by_this_file():

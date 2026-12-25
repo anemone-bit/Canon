@@ -154,6 +154,18 @@ describe('访问管理 · 账号', () => {
     expect(secret.text()).toContain('newbie 的新密码')
     expect(w.get('.secretslot').find('.secret').exists()).toBe(true)
     expect(refresh).toHaveBeenCalledTimes(1)
+    // http 站点上没有剪贴板接口，也要复制得走
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+    const copied: string[] = []
+    document.execCommand = vi.fn(() => {
+      copied.push((document.querySelector('body > textarea') as HTMLTextAreaElement).value)
+      return true
+    })
+    await secret.findAll('button').find((b) => b.text() === '复制')!.trigger('click')
+    await flushPromises()
+    expect(copied).toEqual(['Tq7-random-9x'])
+    expect(useToast().items.map((t) => t.text)).toEqual(['已复制到剪贴板'])
+
     const done = secret.findAll('button').find((b) => b.text() === '知道了')!
     // 普通小号次按钮（白底），不是幽灵按钮：正文色落在 --warn-bg 上这一对不在 tokens.spec 里（A-12）
     expect(done.classes()).not.toContain('ghost')

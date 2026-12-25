@@ -85,4 +85,16 @@ describe('搜索框里的「问答」', () => {
     expect(send).not.toHaveBeenCalled()
     expect(wrapper.get('input').element.value).toBe('退款怎么走')
   })
+
+  it('一句话太长服务端不收：不开新会话，字留着', async () => {
+    const { agent, start, send } = ready(true)
+    const wrapper = mountWith()
+    const long = '长'.repeat(20_001)
+    await wrapper.get('input').setValue(long)
+    await wrapper.get('.ask').trigger('click')
+    expect(start).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(agent.drawerOpen).toBe(false)
+    expect(wrapper.get('input').element.value).toBe(long)
+  })
 })

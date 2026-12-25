@@ -85,6 +85,21 @@ describe('ForceGraph', () => {
     expect(w.emitted('navigate')?.[0]).toEqual(['/doc/f'])
   })
 
+  it('局部图上的服务枢纽：点它去服务页', () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(600)
+    const hub: GraphNode = {
+      data: { id: 'svc:account', label: 'account', kind: 'service', zone: null, href: '/service/account', focus: false },
+    }
+    const member = (id: string): GraphEdge => ({
+      data: { id, source: hub.data.id, target: id, kind: 'service', derivation: 'frontmatter' },
+    })
+    // 只剩枢纽自己有焦点时它落在正中，坐标才说得准；边的形状与真的一样：从枢纽指向文档
+    const w = mountGraph({ nodes: [{ data: { ...hub.data, focus: true } }, node('a'), node('b')], edges: [member('a'), member('b')] })
+    w.get('canvas').element.dispatchEvent(new MouseEvent('click', { clientX: 400, clientY: 300, bubbles: true }))
+    expect(w.emitted('navigate')?.[0]).toEqual(['/service/account'])
+  })
+
   it('切深浅色（html 的 data-theme 变了）就重读画布颜色；卸载时摘掉监听——从前只挂不摘，每进一次关系图就多挂一个', async () => {
     mountGraph()
     const read = vi.spyOn(window, 'getComputedStyle')

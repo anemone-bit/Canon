@@ -21,20 +21,29 @@
  * `conflicts` 逐条列出，编辑器留着。403（只读 token、没有这个目录的写权限）与 503（写锁忙、未就绪）：原因原样
  * 显示，什么都不重试。
  *
+ * 编辑器里没保存的字不丢（lib/useUnsaved）：换一条、走开先问，底稿留在这个标签页里，回来问要不要恢复。恢复的
+ * 仍按打开时的版本交，这期间文档被改过就走上面版本冲突那条路。编辑器得收起的时候（别人已经处理了这条），
+ * 改过的字只读留在「你刚才的版本」里。
+ *
  * 每次动作成功：提示（采纳与修复带这一次的 commit）、通知列表重拉（changed）、重取详情与会话（侧栏角标），
- * 焦点交给标题——原来那颗键多半已经没了。
+ * 焦点交给标题——原来那颗键多半已经没了。采纳、修复要等 git 落库，等的时候人常常已经点开了下一条：那时只提示、
+ * 重拉列表，不碰眼前这一条；没成的原因也走提示，写明是哪一条。
  */
 import { TriangleAlert } from 'lucide-vue-next'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, inject, nextTick, reactive, ref, watch } from 'vue'
 
+import AskDialog from '../AskDialog.vue'
 import AsyncBlock from '../AsyncBlock.vue'
 import DiffView from '../DiffView.vue'
+import DraftOffer from '../DraftOffer.vue'
+import PreviousText from '../PreviousText.vue'
 import SourceEditor from '../SourceEditor.vue'
 import ContributionBody from './ContributionBody.vue'
 import ContributionTimeline from './ContributionTimeline.vue'
 import GateReport from './GateReport.vue'
 import TriageCard from './TriageCard.vue'
-import { ApiError, api } from '../../api'
+import { LIST_CHANGED } from './listChanged'
+import { ApiError, Unauthorized, api } from '../../api'
 import {
   type ActionButton,
   actorLabel,
@@ -49,7 +58,11 @@ import {
   typeLabel,
   when,
 } from '../../lib/contributions'
+import { type Draft, sameText, withOlder } from '../../lib/draft'
+import { useStillHere } from '../../lib/stillHere'
 import { useAsync } from '../../lib/useAsync'
+import { type Editing as Unsaved, useUnsaved } from '../../lib/useUnsaved'
+import { useNav } from '../../stores/nav'
 import { useSession } from '../../stores/session'
 import { useToast } from '../../stores/toast'
 import type { ContributionDetail, ContributionVerb, GateFileReport } from '../../types'
@@ -58,7 +71,10 @@ const props = defineProps<{ id: number }>()
 const emit = defineEmits<{ changed: [] }>()
 
 const session = useSession()
+const nav = useNav()
 const toast = useToast()
+const visit = useStillHere(() => props.id)
+const listChanged = inject(LIST_CHANGED, () => emit('changed'))
 
 const { data, loading, error, reload } = useAsync<ContributionDetail>(() => api.contribution(props.id), {
   watch: () => props.id,
@@ -80,18 +96,55 @@ interface Failure {
 interface Editing {
   mode: 'adopt' | 'fix'
   text: string
+  /** 编辑器载入时的正文，拿来判改没改过；从底稿恢复的没有这一份，一律算改过 */
+  loaded: string | null
   /** 编辑器载入时的版本：提交时作 base_version */
   base: string | null
   loading: boolean
 }
 
 const note = ref('')
-const busy = ref(false)
+/** 正在等返回的条目：各等各的，上一条没返回不挡着审下一条。 */
+const acting = reactive(new Set<number>())
+const busy = computed(() => acting.has(props.id))
 const failure = ref<Failure | null>(null)
 const editing = ref<Editing | null>(null)
-/** 版本冲突后点「载入最新版」之前编辑器里的那份：只读留着，让人把自己的改动复制回去（字不能丢）。 */
+/** 编辑器换成了最新的、或者只能收起时，人写的那一份：只读留着，让人把自己的改动复制回去（字不能丢）。 */
 const previous = ref<string | null>(null)
+/** 上次没保存的那一份：等人决定恢复还是丢掉。 */
+const offer = ref<Draft | null>(null)
 const headEl = ref<HTMLElement | null>(null)
+const dialog = ref<InstanceType<typeof AskDialog> | null>(null)
+/** 每开一次编辑器、取消一次、换一条都 +1：晚到的原文认得出自己过期了。 */
+let opening = 0
+
+/** 编辑器里改过没有；原文还在路上时没有可留的。 */
+const changed = computed(() => {
+  const e = editing.value
+  return !!e && !e.loading && (e.loaded === null || !sameText(e.text, e.loaded))
+})
+
+const draftOf = (id: number) => `contribution:${id}`
+const unsaved = useUnsaved({
+  current: unsavedNow,
+  busy: () => busy.value,
+  // 审核台里别的地址参数变了不算
+  leaves: (to, from) => to.params.id !== from.params.id,
+  dialog,
+})
+
+function unsavedNow(): Unsaved | null {
+  const e = editing.value
+  if (!e && previous.value === null) return null
+  return {
+    what: draftOf(props.id),
+    base: e?.base ?? '',
+    content: e?.text ?? '',
+    previous: previous.value,
+    changed: changed.value,
+    extra: { note: note.value },
+  }
+}
 
 // 换了一条：上一条的备注、错误、编辑器都不该带过来。
 watch(
@@ -99,10 +152,15 @@ watch(
   () => {
     note.value = ''
     failure.value = null
-    editing.value = null
-    previous.value = null
+    offer.value = null
+    closeEditor()
   },
 )
+
+// 载入了一条：上次在这里没保存的还在，就问一句。
+watch(data, (c) => {
+  if (c?.id === props.id && !editing.value && previous.value === null) offer.value = unsaved.find(draftOf(c.id))
+})
 
 const buttons = computed(() => (data.value ? buttonsFor(data.value, 'review') : []))
 const status = computed(() => (data.value ? statusBadge(data.value.status) : null))
@@ -114,54 +172,118 @@ function fail(message: string, extra: Partial<Failure> = {}) {
   failure.value = { message, gates: [], problems: [], stale: false, conflict: false, retry: null, ...extra }
 }
 
+function closeEditor() {
+  opening += 1
+  editing.value = null
+  previous.value = null
+}
+
 async function startEdit(mode: 'adopt' | 'fix', fromRaw = false) {
   const c = data.value
   if (!c?.target_basename) return
+  const mine = ++opening
   failure.value = null
+  // 没理会「上次没保存的改动还在」就又打开了编辑器：那一份放在旁边，不丢
+  if (offer.value) previous.value = withOlder(offer.value.content, offer.value.previous)
+  offer.value = null
   if (mode === 'adopt' && !fromRaw && c.draft_content !== null && !c.draft_stale && c.draft_base_version) {
-    editing.value = { mode, text: c.draft_content, base: c.draft_base_version, loading: false }
+    editing.value = { mode, text: c.draft_content, loaded: c.draft_content, base: c.draft_base_version, loading: false }
     return
   }
-  editing.value = { mode, text: '', base: null, loading: true }
+  editing.value = { mode, text: '', loaded: '', base: null, loading: true }
   try {
     const raw = await api.docRaw(c.target_basename)
-    editing.value = { mode, text: raw.raw, base: raw.version, loading: false }
+    if (mine !== opening) return
+    editing.value = { mode, text: raw.raw, loaded: raw.raw, base: raw.version, loading: false }
   } catch (err) {
+    if (mine !== opening) return
     editing.value = null
     fail(err instanceof ApiError ? err.message : '载入原文失败')
   }
 }
 
+/** 恢复上次没保存的那一份；这条已经不归我改了，就只读给看。 */
+function restore() {
+  const left = offer.value
+  if (!left) return
+  offer.value = null
+  const can = (action: ActionButton['action']) => buttons.value.some((b) => b.action === action)
+  const mode = can('adopt_edit') ? 'adopt' : can('fix') ? 'fix' : null
+  if (!mode) {
+    previous.value = withOlder(left.content, left.previous)
+    return
+  }
+  opening += 1
+  failure.value = null
+  note.value ||= String(left.extra.note ?? '')
+  previous.value = left.previous
+  editing.value = { mode, text: left.content, loaded: null, base: left.base || null, loading: false }
+}
+
+function discard() {
+  unsaved.drop(draftOf(props.id))
+  offer.value = null
+}
+
+async function cancelEdit() {
+  if (changed.value || previous.value !== null) {
+    const sure = await dialog.value?.ask({
+      title: '丢掉这些改动？',
+      message: '取消编辑之后找不回来。',
+      confirmLabel: '丢掉',
+      cancelLabel: '接着改',
+      danger: true,
+    })
+    if (!sure) return
+    unsaved.drop(draftOf(props.id))
+  }
+  closeEditor()
+}
+
 async function run(verb: ContributionVerb, body: Record<string, unknown>) {
   const c = data.value
   if (!c || busy.value) return
-  busy.value = true
+  const here = visit()
+  acting.add(c.id)
   failure.value = null
   try {
     const out = await api.contributionAct(c.id, verb, body)
     // 只有采纳与修复回的是这一次的落库结果；别的动作回详情，里面的 commit_sha 是以前那次的
     const sha = verb === 'adopt' || verb === 'fix' ? commitOf(out) : null
     toast.push(sha ? `${doneText(verb)}（commit ${sha}）` : doneText(verb), 'ok')
-    note.value = ''
-    editing.value = null
-    previous.value = null
-    emit('changed')
-    await reload()
+    listChanged()
     void session.refresh()
+    if (verb === 'adopt' || verb === 'fix') {
+      void nav.refresh()
+      unsaved.drop(draftOf(c.id))
+    }
+    if (!here()) return
+    note.value = ''
+    closeEditor()
+    await reload()
     await nextTick()
-    headEl.value?.focus()
+    if (here()) headEl.value?.focus()
   } catch (err) {
+    // 409 有四种，文案不拿来分辨：先按最新的详情把页面换掉，再看该给哪条出路
+    if (here() && err instanceof ApiError && err.status === 409) await reload()
+    if (!here()) {
+      // 会话没了的那一种不必说：人已经在登录页了
+      const why = err instanceof ApiError ? err.message : '操作失败'
+      if (!(err instanceof Unauthorized)) toast.push(`贡献 #${c.id}：${why}`, 'bad', true)
+      return
+    }
     if (!(err instanceof ApiError)) {
       fail('操作失败')
       return
     }
-    // 409 有四种，文案不拿来分辨：先按最新的详情把页面换掉，再看该给哪条出路
-    if (err.status === 409) await reload()
     const fresh = data.value
     const fromEditor = 'content' in body
     const live = !!fresh && fresh.target_exists && fresh.status === (verb === 'fix' ? 'todo' : 'pending')
     // 重取后已经不是该处理的状态（被驳回、已落库、目标没了）：编辑器收起，不留一颗交不上去的「采纳 / 修复并落库」
-    if (err.status === 409 && !live) editing.value = null
+    if (err.status === 409 && !live) {
+      setAside()
+      editing.value = null
+    }
     const stale = err.status === 409 && verb === 'adopt' && !fromEditor && live && !!fresh?.draft_stale
     // 版本冲突才给「载入最新版」：落库失败的 409 带结构化的 code（不是文案）；「刚被别人认领」「状态变了」没有
     const conflict =
@@ -177,13 +299,18 @@ async function run(verb: ContributionVerb, body: Record<string, unknown>) {
       retry: err.status === 409 && live && landing && !stale && !conflict ? { verb, fromEditor } : null,
     })
   } finally {
-    busy.value = false
+    acting.delete(c.id)
   }
+}
+
+/** 编辑器里改过的字放到旁边，只读留着；没改过就不用留。 */
+function setAside() {
+  if (changed.value && editing.value) previous.value = withOlder(editing.value.text, previous.value)
 }
 
 /** 版本冲突之后：把编辑器换成最新原文（不自动合并）；换之前把刚才那份只读留着。 */
 function loadLatest() {
-  if (editing.value && !editing.value.loading) previous.value = editing.value.text
+  setAside()
   void startEdit(editing.value?.mode ?? 'fix', true)
 }
 
@@ -232,7 +359,7 @@ function submitEdit() {
 
 <template>
   <div class="creview">
-    <AsyncBlock :loading="loading && !data" :error="error" :rows="8" width="none" @retry="reload">
+    <AsyncBlock :loading="loading && data?.id !== id" :error="error" :rows="8" width="none" @retry="reload">
       <article v-if="data" class="cr">
         <header class="chead">
           <h2 ref="headEl" tabindex="-1" class="ctitle">
@@ -256,6 +383,8 @@ function submitEdit() {
         <p v-if="data.target_basename && !data.target_exists" class="notice notice-warn has-icon">
           <TriangleAlert :size="16" aria-hidden="true" /><span>目标文档已不存在（被删除或改名了）：驳回并注明即可。</span>
         </p>
+
+        <DraftOffer v-if="offer" :at="offer.saved_at" @restore="restore" @drop="discard" />
 
         <ContributionBody :c="data" />
         <TriageCard :t="data.triage" :triage-status="data.triage_status" />
@@ -285,12 +414,8 @@ function submitEdit() {
             <div v-for="i in 5" :key="i" class="skeleton" :style="{ width: `${90 - i * 8}%` }" />
           </div>
           <SourceEditor v-else v-model="editing.text" class="editor-limit" :label="editorLabel" required :disabled="busy" />
-          <!-- 「载入最新版」之前的那份：只读、默认展开，复制需要的段落回上面的编辑器 -->
-          <details v-if="previous !== null" class="previous" open>
-            <summary>你刚才的版本（只读，载入最新版之前编辑器里的内容）</summary>
-            <textarea readonly rows="8" aria-label="你刚才的版本" :value="previous" />
-          </details>
         </section>
+        <PreviousText v-if="previous !== null" :text="previous" />
 
         <section v-if="buttons.length || editing" class="acts" aria-label="审核">
           <label class="formfield">
@@ -302,7 +427,7 @@ function submitEdit() {
               <button type="button" class="primary" :disabled="busy || editing.loading" @click="submitEdit">
                 {{ editing.mode === 'adopt' ? '采纳并落库' : '修复并落库' }}
               </button>
-              <button type="button" class="ghost" :disabled="busy" @click="editing = null; previous = null">取消编辑</button>
+              <button type="button" class="ghost" :disabled="busy" @click="cancelEdit">取消编辑</button>
             </template>
             <template v-else>
               <button
@@ -346,6 +471,7 @@ function submitEdit() {
         </section>
       </article>
     </AsyncBlock>
+    <AskDialog ref="dialog" />
   </div>
 </template>
 
@@ -396,17 +522,6 @@ function submitEdit() {
 .editbox .editor-limit {
   max-height: 60vh;
   overflow-y: auto;
-}
-.previous summary {
-  color: var(--fg-mid);
-  font-size: 0.84rem;
-  cursor: pointer;
-}
-.previous textarea {
-  width: 100%;
-  margin-top: 0.4rem;
-  font-family: var(--mono);
-  font-size: 0.84rem;
 }
 .acts {
   display: grid;

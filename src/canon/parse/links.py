@@ -6,8 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
-
-from canon.parse.markdown_scan import extract_relative_links, extract_wiki_links
+from collections.abc import Collection
 
 
 def assign_basenames(conn: sqlite3.Connection, visibility: str) -> None:
@@ -30,6 +29,24 @@ def assign_basenames(conn: sqlite3.Connection, visibility: str) -> None:
     conn.executemany("UPDATE doc SET basename = ? WHERE id = ?", changes)
 
 
+def twins_of(conn: sqlite3.Connection, path: str) -> frozenset[str]:
+    """文件名相同的另外几篇（各目录的 README），去掉 .md 的路径。"""
+    name = path.rsplit("/", 1)[-1]
+    rows = conn.execute("SELECT path FROM doc WHERE visibility = 'public' AND path LIKE ?", (f"%{name}",))
+    return frozenset(
+        r["path"].removesuffix(".md") for r in rows if r["path"] != path and r["path"].rsplit("/", 1)[-1] == name
+    )
+
+
+def loses_short_name(basename: str, new_path: str, twins: Collection[str]) -> bool:
+    """文件名没变、只是搬到 ``new_path``，裸名 ``[[basename]]`` 会不会因此改指另一篇重名的。
+
+    与 ``assign_basenames`` 同一个排法：搬走之后 ``twins`` 里有更浅的，短名字就归它了。
+    """
+    key = new_path.removesuffix(".md")
+    return "/" not in basename and any((t.count("/"), t) < (key.count("/"), key) for t in twins)
+
+
 def build_basename_map(conn: sqlite3.Connection, visibility: str) -> dict[str, int]:
     """basename → doc id。
 
@@ -46,17 +63,19 @@ def build_basename_map(conn: sqlite3.Connection, visibility: str) -> dict[str, i
 def build_asset_map(conn: sqlite3.Connection, visibility: str) -> dict[str, int]:
     """附件的查找表：路径、含扩展名的文件名、不含扩展名的文件名都能命中。
 
-    Obsidian 允许 ``![[REQ-53-v2-1]]`` 这样省略扩展名地嵌入图片，所以三种键都要收。
+    Obsidian 允许 ``![[REQ-53-v2-1]]`` 这样省略扩展名地嵌入图片，所以三种键都要收。先收完全部路径，再收
+    文件名：根目录的 ``image.png`` 路径与文件名是同一个键，混着收会被别的目录的同名图占走。
+    先后顺序与 ``query.docs.find_asset`` 一致。
     """
-    out: dict[str, int] = {}
-    for row in conn.execute(
+    rows = conn.execute(
         "SELECT id, path, basename FROM asset WHERE visibility = ? ORDER BY path",
         (visibility,),
-    ):
-        out.setdefault(row["path"], row["id"])
+    ).fetchall()
+    out: dict[str, int] = {row["path"]: row["id"] for row in rows}
+    for row in rows:
         out.setdefault(row["basename"], row["id"])
-        stem = row["basename"].rsplit(".", 1)[0]
-        out.setdefault(stem, row["id"])
+    for row in rows:
+        out.setdefault(row["basename"].rsplit(".", 1)[0], row["id"])
     return out
 
 
@@ -87,56 +106,6 @@ def resolve_target(
             return hit
         return by_basename.get(target.rsplit("/", 1)[-1])
     return by_basename.get(target)
-
-
-def rebuild_links(conn: sqlite3.Connection, visibility: str) -> tuple[int, int]:
-    """整表替换该 visibility 下的链接，返回 (总数, 断链数)。
-
-    解析顺序：文档 → 附件 → 断链。指向真实存在的附件不算断链，否则 22 张图的
-    嵌入会把库健康清单淹掉。
-    """
-    conn.execute(
-        "DELETE FROM link WHERE src_doc IN (SELECT id FROM doc WHERE visibility = ?)",
-        (visibility,),
-    )
-    by_basename = build_basename_map(conn, visibility)
-    by_path = build_path_map(conn, visibility)
-    by_asset = build_asset_map(conn, visibility)
-    rows: list[tuple] = []
-    broken = 0
-    for doc in conn.execute(
-        "SELECT id, path, body FROM doc WHERE visibility = ?", (visibility,)
-    ).fetchall():
-        for link in [*extract_wiki_links(doc["body"]), *extract_relative_links(doc["body"], doc["path"])]:
-            resolved = resolve_target(
-                link.target, link.form, doc["id"], by_basename, by_path
-            )
-            asset = None
-            if resolved is None:
-                asset = by_asset.get(link.target) if link.form == "rel" else resolve_asset(link.raw, link.target, by_asset)
-                if asset is None and link.form == "rel" and "." not in link.target.rsplit("/", 1)[-1]:
-                    continue  # 指向目录：不是断链，也没有哪篇文档可连
-                if asset is None:
-                    broken += 1
-            rows.append(
-                (
-                    doc["id"],
-                    link.target,
-                    link.section,
-                    link.alias,
-                    resolved,
-                    asset,
-                    link.form,
-                    int(link.embed),
-                    link.line,
-                )
-            )
-    conn.executemany(
-        "INSERT INTO link (src_doc, target_raw, target_section, alias, target_resolved, "
-        "target_asset, form, embed, line) VALUES (?,?,?,?,?,?,?,?,?)",
-        rows,
-    )
-    return len(rows), broken
 
 
 def resolve_asset(raw: str, target: str, by_asset: dict[str, int]) -> int | None:

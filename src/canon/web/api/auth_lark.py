@@ -401,10 +401,13 @@ def bind(
     _require_effective(request, conn)
     username = _web_session(principal)
     token, pending = _live_pending(request)
-    if identity_auth.password_locked(username):
-        raise HTTPException(status_code=429, detail=BIND_LOCKED)
-    if users.authenticate(conn, username, body.password) is None:
-        identity_auth.note_password_failure(username)
+    try:
+        verified = identity_auth.password_attempt(
+            username, lambda: users.authenticate(conn, username, body.password)
+        )
+    except identity_auth.TooManyAttempts:
+        raise HTTPException(status_code=429, detail=BIND_LOCKED) from None
+    if verified is None:
         raise HTTPException(status_code=403, detail=BIND_WRONG)
     identity_auth.clear_password_failures(username)
     pending = _claim_pending(token)
@@ -442,18 +445,21 @@ def move(
 ) -> dict[str, Any]:
     """改用老账号：Lark 自助开通、还没有密码的账号，把 Lark 绑定挪到自己的老账号上。
 
-    验老账号的用户名密码，走登录口那一套试错限流（``login_locked``，429）；错了 403（不是 401）。
+    验老账号的用户名密码，走登录口那一套试错限流（``login_attempt``，429）；错了 403（不是 401）。
     成功后新号停用（它的会话与 token 随之作废），给老账号发新会话，返回老账号的会话载荷。
     密码错与被锁都记 ``login_failed`` 审计与使用日志（口径同 ``POST /api/session``），好让盯暴力猜密码的人看得到。
     """
     _require_effective(request, conn)
     fresh = _web_session(principal)
     ip = request.client.host if request.client else None
-    if identity_auth.login_locked(creds.username):
+    try:
+        verified = identity_auth.login_attempt(
+            creds.username, lambda: users.authenticate(conn, creds.username, creds.password)
+        )
+    except identity_auth.TooManyAttempts:
         _login_failed(conn, ip, creds.username, locked=True)
-        raise HTTPException(status_code=429, detail=LOGIN_LOCKED)
-    if users.authenticate(conn, creds.username, creds.password) is None:
-        identity_auth.note_login_failure(creds.username)
+        raise HTTPException(status_code=429, detail=LOGIN_LOCKED) from None
+    if verified is None:
         _login_failed(conn, ip, creds.username, locked=False)
         raise HTTPException(status_code=403, detail=LOGIN_FAILED)
     identity_auth.clear_login_failures(creds.username)

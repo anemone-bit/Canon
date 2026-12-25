@@ -61,6 +61,14 @@ _PERSISTENT_TABLES = (
 )
 _SCHEMA_SQL = Path(__file__).with_name("schema.sql")
 
+#: 索引是按哪一版规则建的（``indexing.indexer.INDEX_REV``）；对不上就要整库重算
+META_INDEX_REV = "index_rev"
+#: 没能收进索引的文件：JSON 数组，每项是 [路径, 原因]。索引器写，库健康页读
+META_SKIPPED = "index_skipped"
+#: 其中只是暂时读不了的（被别的程序占着、没有读权限）：JSON 数组，每项是路径。
+#: 文件之后未必再变，能读了要自己补上，见 ``indexer.unread_is_back``
+META_UNREAD = "index_unread"
+
 
 def connect(db_path: Path | str) -> sqlite3.Connection:
     """打开（必要时创建）索引库。手动事务模式，便于整轮重建原子提交。"""
@@ -127,10 +135,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     for table in _DERIVED_TABLES:
         if table in have:
             conn.execute(f"DROP TABLE IF EXISTS {table}")
-    # synonym_rev / synonym_issues 描述的是刚丢掉的 synonym_term：表空了，版本号与问题清单不能还留着
+    # 这些说的都是刚丢掉的派生表：表空了，版本号与问题清单不能还留着
     conn.execute(
         "DELETE FROM meta WHERE key IN "
-        "('commit_sha', 'indexed_at', 'synonym_rev', 'synonym_issues', 'layout', 'layout_error')"
+        "('commit_sha', 'indexed_at', 'synonym_rev', 'synonym_issues', 'layout', 'layout_error', "
+        f"'{META_INDEX_REV}', '{META_SKIPPED}', '{META_UNREAD}')"
     )
 
 

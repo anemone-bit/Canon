@@ -8,11 +8,12 @@
  * 撤回、重新打开之后（changed）整张列表重拉：状态 chip 要跟着换。
  */
 import { ArrowLeft, Inbox } from 'lucide-vue-next'
-import { computed, reactive } from 'vue'
+import { computed, provide, reactive } from 'vue'
 import { useRoute } from 'vue-router'
 
 import AsyncBlock from '../components/AsyncBlock.vue'
 import EmptyState from '../components/EmptyState.vue'
+import { LIST_CHANGED } from '../components/contrib/listChanged'
 import { api } from '../api'
 import { type QueueRow, queueRows, when } from '../lib/contributions'
 import { useAsync } from '../lib/useAsync'
@@ -24,6 +25,7 @@ const { data, loading, error, reload } = useAsync<QueueRow[]>(async () => {
   return queueRows(mine.items, mineProposals.proposals)
 })
 const rows = computed(() => data.value ?? [])
+provide(LIST_CHANGED, () => void reload())
 
 /** 本页看过的条目（c<id>）：圆点当场去掉。 */
 const seen = reactive(new Set<string>())

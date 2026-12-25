@@ -11,7 +11,7 @@
  * 近期（14 天内）有 token 用过的人默认不勾（connected_hint），没用过的默认勾上。
  *
  * 复制失败分两种说法（同接入球）：签发失败（后端的话）与浏览器不让写剪贴板；前者说明提示词没拿到，后者说明
- * 拿到了但没进剪贴板，处置不同。
+ * 拿到了但没进剪贴板，处置不同：后者把整段摆出来让人手动复制。
  */
 import { Blocks, Inbox, Upload } from 'lucide-vue-next'
 import { computed, ref } from 'vue'
@@ -19,6 +19,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import { api } from '../api'
 import AsyncBlock from '../components/AsyncBlock.vue'
+import CopyFallback from '../components/CopyFallback.vue'
 import EmptyState from '../components/EmptyState.vue'
 import UnderlineTabs from '../components/UnderlineTabs.vue'
 import { isWriter } from '../lib/access'
@@ -95,6 +96,8 @@ function labelTone(s: SkillSummary): 'info' | 'warn' {
 
 const busy = ref(false)
 const failed = ref('')
+/** 复制不了时摆出来让人手动复制的整段：顺带接入的话里面有刚签的 token，别处看不到它的明文。 */
+const manual = ref('')
 
 /** 拿到提示词（build）、写进剪贴板。成功返回 null，失败返回给人看的一句话。 */
 async function copyPrompt(build: () => Promise<string>): Promise<string | null> {
@@ -113,6 +116,8 @@ async function copySelected() {
   if (busy.value || !selected.value.length) return
   busy.value = true
   failed.value = ''
+  manual.value = ''
+  let text = ''
   failed.value =
     (await copyPrompt(async () => {
       let connect: string | null = null
@@ -132,8 +137,12 @@ async function copySelected() {
         selected.value.map((s) => ({ name: s.name })),
         withConnect.value,
       )
-      return composePrompt(connect, out.prompt)
+      return (text = composePrompt(connect, out.prompt))
     })) ?? ''
+  if (failed.value && text) {
+    failed.value = '浏览器不让写剪贴板，请手动复制下面这段。'
+    manual.value = text
+  }
   busy.value = false
 }
 
@@ -304,6 +313,7 @@ const pending = computed(() => data.value?.pending ?? [])
       </div>
       <p v-if="canonWarning" class="note warn">选中的技能要用 canon；没接过的话勾上『顺带接入』</p>
       <p v-if="failed" class="notice notice-bad note" role="alert">{{ failed }}</p>
+      <CopyFallback v-if="manual" class="note" :text="manual" label="安装提示词" />
     </section>
   </div>
 </template>

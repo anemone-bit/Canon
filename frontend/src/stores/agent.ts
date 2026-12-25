@@ -11,16 +11,18 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { ChatStore, clearChatFor, toWire } from '../lib/chatStore'
+import { ChatStore, MAX_TEXT, clearChatFor, fitWire, sizeOf, toWire } from '../lib/chatStore'
 import type { ChatMessage, Conversation } from '../lib/chatStore'
+import { fmtCount } from '../lib/home'
 import { SseError, streamSse } from '../lib/sse'
 import { useSession } from './session'
 import { useToast } from './toast'
 
-/** 一轮流式生成：会话 + 它有没有被删掉（删了就不再存）。 */
+/** 一轮流式生成：会话 + 它有没有被删掉（删了就不再存）+ 存到谁的历史里（中途换了人，也只存回提问的人名下）。 */
 interface Run {
   conv: Conversation
   dropped: boolean
+  store: ChatStore | null
 }
 
 export const useAgent = defineStore('agent', () => {
@@ -106,10 +108,22 @@ export const useAgent = defineStore('agent', () => {
 
   /** 登出时把这个人的历史抹掉。 */
   function wipe(who: string) {
-    clearChatFor(who)
     if (live) discardLive()
+    clearChatFor(who)
+    forget()
+  }
+
+  /** 会话没了：放下内存里的，存在浏览器里的留着——按人分开，同一个人登录回来接着看。 */
+  function forget() {
+    if (live) {
+      // 没答完的那段收个尾再存，免得登录回来它一直显示「思考中…」
+      for (const m of live.conv.messages) if (m.pending) m.pending = false
+      persist(live.conv, live.store)
+      discardLive()
+    }
     conversation.value = null
     history.value = []
+    drawerOpen.value = false
   }
 
   /** 流式中的那段被删了：停流，且不再存它。 */
@@ -119,8 +133,8 @@ export const useAgent = defineStore('agent', () => {
     stop()
   }
 
-  function persist(target: Conversation) {
-    const result = store()?.save(target)
+  function persist(target: Conversation, to: ChatStore | null) {
+    const result = to?.save(target)
     if (result && !result.ok) {
       toast.push('浏览器存不下了，这段没能存进历史（刷新后会丢）。', 'bad')
     } else if (result && result.evicted > 0) {
@@ -135,9 +149,17 @@ export const useAgent = defineStore('agent', () => {
     streaming.value = false
   }
 
+  /** 这一条发不发得了。太长的服务端不收：当场说，返回 false——调用的地方别清输入框。 */
+  function accepts(text: string): boolean {
+    const size = sizeOf(text.trim())
+    if (size <= MAX_TEXT) return true
+    toast.push(`一条最多 ${fmtCount(MAX_TEXT)} 字，这条有 ${fmtCount(size)} 字，缩短后再发。`, 'warn')
+    return false
+  }
+
   async function send(text: string, docContext?: string) {
     const body = text.trim()
-    if (!body || streaming.value) return
+    if (!body || streaming.value || !accepts(body)) return
     if (!conversation.value) load()
     const current = conversation.value
     if (!current) return
@@ -150,28 +172,31 @@ export const useAgent = defineStore('agent', () => {
     // 收集不到——界面要等到别的响应式写入（streaming = false）才顺带刷一次，
     // 表现就是「不流式」：全部内容在结束那一刻一起冒出来。
     const answer = current.messages[current.messages.length - 1]
-    const run: Run = { conv: current, dropped: false }
+    const run: Run = { conv: current, dropped: false, store: store() }
     live = run
-    persist(current)
+    const { messages: wire, cut } = fitWire(toWire(current.messages))
+    if (cut) answer.trimmed = true
+    persist(current, run.store)
 
     streaming.value = true
     const mine = (controller = new AbortController())
     try {
       for await (const event of streamSse(
         '/api/agent/ask',
-        { messages: toWire(current.messages), doc_context: docContext },
+        { messages: wire, doc_context: docContext },
         { signal: mine.signal },
       )) {
         apply(current, answer, event.event, event.data)
         // 边收边落缓存：断线或刷新回来看得到已完成的部分
-        if ((event.event === 'tool' || event.event === 'done') && !run.dropped) persist(current)
+        if ((event.event === 'tool' || event.event === 'done') && !run.dropped) persist(current, run.store)
       }
     } catch (error) {
       if ((error as Error)?.name === 'AbortError') {
         answer.content = `${answer.content}\n\n（已停止）`
       } else if (error instanceof SseError && error.status === 401) {
-        session.clear()
-        toast.push('登录已过期，请重新登录。', 'bad')
+        answer.fallback = { reason: '登录已过期', results: [], transport: true }
+        // 流不走 api 层，那边的「会话过期」处理轮不到。重取一次会话，让它按同一条路收拾、去登录页
+        await session.refresh()
       } else if (!answer.fallback) {
         // 浏览器侧的网络 / 传输失败：借 fallback 把原因摆出来，但打上 transport 标记——它不是「库里缺内容」，
         // 「报缺口」提示条不该认它。服务端已经发过真降级的就保留那一份（带着已检索到的结果），别拿传输错误盖掉
@@ -184,7 +209,7 @@ export const useAgent = defineStore('agent', () => {
     } finally {
       answer.pending = false
       // 只收拾自己的摊子：stop() 之后可能已经开了下一轮，别把人家的 live / 控制器清掉
-      if (!run.dropped) persist(current)
+      if (!run.dropped) persist(current, run.store)
       if (live === run) live = null
       if (controller === mine) {
         streaming.value = false
@@ -207,6 +232,8 @@ export const useAgent = defineStore('agent', () => {
     remove,
     clearAll,
     wipe,
+    forget,
+    accepts,
     send,
     stop,
   }

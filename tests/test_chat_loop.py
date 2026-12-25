@@ -289,6 +289,22 @@ def test_citations_dedupe_and_keep_sections(ctx):
 # ── 留痕 ────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("explode_on, stop", [(None, "end_turn"), (0, "error")])
+def test_a_finished_answer_still_ends_when_its_audit_row_cannot_be_written(ctx, monkeypatch, explode_on, stop):
+    """库正忙、审计写不进去：字已经全发出去了，结束事件照样要到，不然浏览器当成断网。"""
+    import sqlite3
+
+    from canon.core import audit
+
+    def locked(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(audit, "record", locked)
+    provider = FakeProvider([TextDelta("好"), Stop("end_turn")], explode_on=explode_on)
+    events = run(ctx, provider, [{"role": "user", "content": "问"}])
+    assert events[-1] == chat.DoneEvent(stop, 0)
+
+
 def test_the_audit_records_who_read_what_but_never_the_conversation(ctx):
     conn, _, _ = ctx
     p = FakeProvider(

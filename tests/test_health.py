@@ -96,3 +96,39 @@ def test_orphan_docs_respect_the_visible_directories(indexed_mini):
     for row in orphan_docs(conn, product):
         directory = row.path.rsplit("/", 1)[0] if "/" in row.path else "."
         assert product.can_see_dir(directory)
+
+
+def test_broken_links_of_one_document(indexed_mini):
+    """打开一篇文档只要它自己的断链：结果与「全库取出来再挑」一样，可见范围照样管用。"""
+    from canon.identity.access import viewer_for
+
+    conn, _ = indexed_mini
+    ids = {r["path"]: r["id"] for r in conn.execute("SELECT id, path FROM doc")}
+    everything = broken_links(conn)
+    assert everything
+    for path, doc_id in ids.items():
+        assert broken_links(conn, doc_id=doc_id) == [r for r in everything if r.src_path == path]
+    nobody = viewer_for(None, [])
+    assert all(broken_links(conn, nobody, doc_id=doc_id) == [] for doc_id in ids.values())
+
+
+def test_a_file_left_out_of_the_index_is_listed_once(indexed_mini):
+    """读不了的那篇还留着上一版，上一版的 frontmatter 又是坏的：只说「没有更新进索引」这一条。"""
+    from canon.core.db import META_SKIPPED, set_meta
+
+    conn, _ = indexed_mini
+    path = "program/apis/crm/crm-Customer.md"
+    assert path in {r.path for r in missing_frontmatter(conn)}
+    set_meta(conn, META_SKIPPED, f'[["{path}", "文件读不了"]]')
+    assert [r.reason for r in missing_frontmatter(conn) if r.path == path] == ["文件读不了"]
+
+
+def test_rows_say_whether_the_document_has_a_page(indexed_mini):
+    """文件名不合规、第一次就没收进来的，站上没有它的页面，前端不能给链接；读不了但留着上一版的有。"""
+    from canon.core.db import META_SKIPPED, set_meta
+
+    conn, _ = indexed_mini
+    kept, absent = "program/apis/crm/crm-Customer.md", "program/apis/crm/坏.md"
+    assert {r.path: r.indexed for r in missing_frontmatter(conn)} == {kept: True}
+    set_meta(conn, META_SKIPPED, f'[["{kept}", "文件读不了"], ["{absent}", "解析出错"]]')
+    assert {r.path: r.indexed for r in missing_frontmatter(conn)} == {kept: True, absent: False}

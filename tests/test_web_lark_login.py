@@ -13,6 +13,7 @@ import json
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from burst_helpers import burst, slow_verify
 from larklogin_helpers import APP_ID, SECRET, TOKEN, USER_DEFAULTS, FakeLark
 from settings_helpers import RAW_KEY
 
@@ -963,6 +964,24 @@ def test_logged_in_bind_is_locked_after_too_many_wrong_passwords(lark_site):
     r = c.post("/api/auth/lark/bind", json={"password": PASSWORD})
     assert r.status_code == 429 and r.json() == {"detail": "试错太多次了，10 分钟后再试。"}, "锁住期间对的密码也不放"
     assert binding_of(lark_site, "henry") is None and "pending" in methods(c)
+
+
+def test_simultaneous_guesses_on_bind_and_move_get_five_tries(lark_site, monkeypatch):
+    """绑定与「改用老账号」也是验密码的口子：一波同时到的，真去验的同样只有 5 个。"""
+    lark_site.account("henry", ["admin"])
+    c = provisioned(lark_site)  # 已登录成 henry.ford
+    lark_user(lark_site, union_id="on_u2", name="李四", en_name="")
+    go(c)
+    tried = slow_verify(monkeypatch)
+
+    codes = burst(9, lambda: c.post("/api/auth/lark/bind", json={"password": "wrong"}).status_code)
+    assert sorted(codes) == [403] * 5 + [429] * 4 and len(tried) == 5
+
+    tried.clear()
+    codes = burst(9, lambda: c.post(
+        "/api/auth/lark/move", json={"username": "henry", "password": "wrong"}
+    ).status_code)
+    assert sorted(codes) == [403] * 5 + [429] * 4 and len(tried) == 5
 
 
 def test_logged_in_bind_needs_a_web_session_and_a_pending(lark_site):

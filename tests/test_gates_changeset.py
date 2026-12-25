@@ -9,7 +9,15 @@ import pytest
 from canon.core.layout import parse_layout
 from canon.identity.access import viewer_for
 from conftest import MINI_KB
-from canon.writeback.gates import GATES, GateItem, path_problem, run_changeset_gates, run_gates
+from canon.writeback.gates import (
+    GATES,
+    GateContext,
+    GateItem,
+    gate_no_sensitive,
+    path_problem,
+    run_changeset_gates,
+    run_gates,
+)
 
 WRITER = viewer_for(
     "lisi",
@@ -315,6 +323,89 @@ def test_the_sensitive_gate_judges_each_item(indexed_mini):
     reports = run_changeset_gates(conn, [clean, dirty], WRITER)
     assert _gate(reports, clean.path, "no_sensitive").ok is True
     assert _gate(reports, dirty.path, "no_sensitive").ok is False
+
+
+PROTECTED = parse_layout('protected = ["secrets", "hr"]\n')
+
+
+def _references(conn, item):
+    return gate_no_sensitive(conn, item, GateContext(ADMIN_RW, (item,), layout=PROTECTED))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "挂载到 /run/secrets/db_password",
+        "`GET /api/chr/list`",
+        "`GET /api/hr/list`",
+        "https://example.com/secrets/rotate",
+        "看 my-secrets/ 和 app.secrets/x",
+        "${ROOT}/secrets/x",
+        "secrets 和 hr 是两个目录",
+    ],
+)
+def test_a_path_that_only_looks_like_a_protected_directory_is_fine(indexed_mini, line):
+    """目录名撞上容器路径、接口路径里的一段，不是引用。"""
+    assert _references(indexed_mini[0], _create("program/x.md", f"{line}\n")).ok is True
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "口令见 secrets/db.md",
+        "口令见secrets/db.md。",
+        "口令见 `secrets/`",
+        "[口令](/secrets/db.md)",
+        "[口令](../Secrets/db.md)",
+        "[口令](./../secrets/db.md)",
+        "[口令](%73ecrets/../../%73ecrets/db.md)",
+        "[口令][1]\n\n[1]: ../secrets/db.md",
+        "见/secrets/db.md",
+        "见../secrets/db.md",
+        "见./secrets/db.md",
+        "[[secrets/db]]",
+        "![[hr/工资.xlsx]]",
+        '"secrets/db"',
+    ],
+)
+def test_a_new_reference_into_a_protected_directory_is_blocked(indexed_mini, line):
+    got = _references(indexed_mini[0], _create("program/x.md", f"{line}\n"))
+    assert got.ok is False and ("secrets/" in got.message or "hr/" in got.message)
+
+
+def test_a_link_is_judged_by_where_it_leads(indexed_mini):
+    """受保护的是多级目录时，从旁边的文档写相对链接，正文里根本不出现它的完整路径。"""
+    layout = parse_layout('protected = ["ops/secrets"]\n')
+
+    def ok(path, text, **kw):
+        item = GateItem(kw.pop("op", "create"), "x", path, content=text, **kw)
+        return gate_no_sensitive(indexed_mini[0], item, GateContext(ADMIN_RW, (item,), layout=layout)).ok
+
+    assert ok("ops/x.md", "![](secrets/key.png)\n") is False
+    assert ok("ops/run/x.md", "[口令](../secrets/db.md)\n") is False
+    assert ok("guides/x.md", "[口令](secrets/db.md)\n") is True
+    old = "[口令](secrets/db.md)\n"
+    assert ok("ops/x.md", old + "改了个错字\n", op="edit", old_text=old) is True
+
+
+def test_a_reference_that_was_already_there_does_not_block_an_unrelated_edit(indexed_mini):
+    """与断链同一个道理：只管新写进去的；同一个目录下换一个路径也是新写的。"""
+    conn, _ = indexed_mini
+    old = "口令见 secrets/db.md\n"
+
+    def edit(new):
+        return _references(conn, GateItem("edit", "x", "program/x.md", content=new, old_text=old))
+
+    assert edit(old + "改了个错字\n").ok is True
+    assert edit(old + "还有 secrets/redis.md\n").ok is False
+
+
+def test_the_original_falls_back_to_the_index(indexed_mini):
+    """提案提交时手上没有原文，退回索引里那一版。"""
+    conn, _ = indexed_mini
+    conn.execute("UPDATE doc SET body = body || '口令见 secrets/db.md' WHERE basename = 'crm-Customer'")
+    item = GateItem("edit", "crm-Customer", "program/apis/crm/crm-Customer.md", content="# 改了\n口令见 secrets/db.md\n")
+    assert _references(conn, item).ok is True
 
 
 # ── 6. 变更三处成对：同集带上配对文档就不提示 ─────────────────────

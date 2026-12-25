@@ -8,7 +8,9 @@ bare 仓库；同步改成 fetch + 快进 / rebase 未推送的提交（``writeb
 from __future__ import annotations
 
 import datetime
+import os
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 
@@ -19,6 +21,8 @@ class GitError(RuntimeError):
 #: 站内落库的提交者。作者是负责最终内容的人，提交者恒为它。
 BOT_NAME = "Canon Bot"
 BOT_EMAIL = "canon-bot@localhost"
+#: 站内自己推送时给 git 带的环境变量，bare 仓库的钩子脚本见到它就放行
+SITE_PUSH = "CANON_SITE_PUSH"
 
 
 def bot_args() -> tuple[str, ...]:
@@ -27,9 +31,15 @@ def bot_args() -> tuple[str, ...]:
 
 
 def git_run(
-    repo: Path, *args: str, timeout: float | None = None
+    repo: Path,
+    *args: str,
+    timeout: float | None = None,
+    stdin: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """跑 git，不管成败都把结果交回来——要看退出码与输出的调用方用它。
+
+    ``stdin`` 给 ``--stdin`` 这类一次问一批的命令；``env`` 在当前环境之上加几个变量。
 
     ``timeout`` 给了且过了那么多秒还没回应：当成失败处理，不让调用方（以及它可能正占着的
     写锁）被一个挂起的远端一直卡住。返回码固定成 124（shell「命令超时」的约定退出码），
@@ -44,7 +54,9 @@ def git_run(
             text=True,
             encoding="utf-8",
             errors="replace",
+            input=stdin,
             timeout=timeout,
+            env={**os.environ, **env} if env else None,
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
@@ -55,8 +67,8 @@ def git_run(
         )
 
 
-def _git(repo: Path, *args: str) -> str:
-    proc = git_run(repo, *args)
+def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
+    proc = git_run(repo, *args, stdin=stdin)
     if proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} 失败（{proc.returncode}）：{proc.stderr.strip()}")
     return proc.stdout

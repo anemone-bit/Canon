@@ -1,5 +1,5 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const session = vi.hoisted(() => vi.fn())
 
@@ -51,5 +51,78 @@ describe('重取会话（角标跟着变）', () => {
     session.mockRejectedValue(new Unauthorized())
     await store.refresh()
     expect(store.session).toBeNull()
+  })
+})
+
+describe('重取还没回来就换了人', () => {
+  it('上一个人的会话晚到：不收，不会把他又摆回来', async () => {
+    const store = useSession()
+    store.session = ME
+    let late!: (value: Session) => void
+    session.mockReturnValueOnce(new Promise((resolve) => (late = resolve)))
+    const pending = store.refresh()
+    store.clear()
+    late(ME)
+    await pending
+    expect(store.session).toBeNull()
+  })
+
+  it('旧请求晚到的 401 也不把刚登录的人清掉', async () => {
+    const store = useSession()
+    store.session = ME
+    let fail!: (reason: unknown) => void
+    session.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)))
+    const pending = store.refresh()
+    store.adopt({ ...ME, user_id: 'wangwu' })
+    fail(new Unauthorized())
+    await pending
+    expect(store.session?.user_id).toBe('wangwu')
+  })
+})
+
+describe('第一次取会话', () => {
+  it('连不上：抛出去，不当成「没登录」——下一次还会再取', async () => {
+    const store = useSession()
+    session.mockRejectedValueOnce(new ApiError(502, 'bad gateway'))
+    await expect(store.load()).rejects.toThrow('bad gateway')
+    expect(store.ready).toBe(false)
+    session.mockResolvedValue(ME)
+    expect(await store.load()).toEqual(ME)
+  })
+
+  it('401：就是没登录，不再反复取', async () => {
+    const store = useSession()
+    session.mockRejectedValue(new Unauthorized())
+    expect(await store.load()).toBeNull()
+    expect(await store.load()).toBeNull()
+    expect(session).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('一直开着的标签页', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('会话放久了，换页时在后台重取一次；刚取过的不取', async () => {
+    vi.useFakeTimers()
+    const store = useSession()
+    session.mockResolvedValue(ME)
+    await store.load()
+    store.refreshIfOld()
+    expect(session).toHaveBeenCalledTimes(1)
+
+    vi.advanceTimersByTime(61_000)
+    store.refreshIfOld()
+    store.refreshIfOld()
+    expect(session).toHaveBeenCalledTimes(2)
+  })
+
+  it('没登录不取', async () => {
+    vi.useFakeTimers()
+    const store = useSession()
+    session.mockRejectedValue(new Unauthorized())
+    await store.load()
+    vi.advanceTimersByTime(61_000)
+    store.refreshIfOld()
+    expect(session).toHaveBeenCalledTimes(1)
   })
 })

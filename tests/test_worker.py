@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import shutil
+import sqlite3
 import threading
 
 import pytest
@@ -19,7 +20,7 @@ from canon.identity.access import set_role_write_scopes, viewer_for, viewer_from
 from canon.identity.users import create_user
 from canon.query.docs import get_doc
 from canon.writeback import contributions as C
-from canon.writeback import engine
+from canon.writeback import engine, publish
 from canon.writeback import proposals as P
 from canon.writeback import worker as W
 from canon.writeback.attribution import Attribution
@@ -153,6 +154,87 @@ def test_a_push_left_behind_goes_out_and_its_proposal_is_settled(kb):
     assert (out["pushed"], out["unpushed"], out["merged"]) == (True, 0, [p.id])
     assert git(kb.origin, "rev-parse", "main").strip() == landed.commit
     assert P.get(kb.conn, p.id).status == "merged"
+
+
+DROP = {"kind": "delete", "target_basename": "crm-Customer", "rationale": "下线"}
+
+
+def _locked(*args, **kwargs):
+    raise sqlite3.OperationalError("database is locked")
+
+
+def test_a_landed_proposal_whose_status_was_not_saved_is_settled(kb, monkeypatch):
+    """已经推上去了，只是那一刻库正忙、状态没写进去：话要说对，下一轮自己补上，补上之后不能再拒绝。"""
+    lisi = V(kb, "lisi")
+    p = P.approve(kb.conn, lisi, P.submit(kb.conn, BOSS, **DROP).id, "好")
+    with monkeypatch.context() as m:
+        m.setattr(P, "mark_merged", _locked)
+        code, reason = publish.publish_or_refusal(kb.conn, kb.settings, p, lisi)
+    assert code == "pending_push" and "已通过并落库" in reason and "推送还没完成" not in reason, reason
+    stuck = P.get(kb.conn, p.id)
+    assert (stuck.status, stuck.commit_sha) == ("approved_pending_push", None)
+
+    assert _worker(kb).push_once()["merged"] == [p.id]
+    got = P.get(kb.conn, p.id)
+    assert (got.status, got.commit_sha) == ("merged", git(kb.origin, "rev-parse", "main").strip())
+    with pytest.raises(ValueError, match="merged"):
+        P.reject(kb.conn, BOSS, p.id, "算了")
+
+
+def test_a_proposal_still_being_landed_is_not_settled(kb, monkeypatch):
+    """落库正做到「提交了、还没推」：这个提交可能还会撤回，不能先说成已合入。"""
+    p = P.approve(kb.conn, BOSS, P.submit(kb.conn, BOSS, **DROP).id, "好")
+    with monkeypatch.context() as m:
+        m.setattr(P, "mark_merged", _locked)
+        with pytest.raises(publish.PushFailed):
+            publish.publish(kb.conn, kb.settings, p, BOSS, push=False)
+    monkeypatch.setattr(W, "rev_count", lambda *a, **kw: 0)  # 数的那一刻还没提交
+    assert _worker(kb).push_once()["merged"] == []
+    assert P.get(kb.conn, p.id).status == "approved_pending_push"
+
+
+@pytest.mark.parametrize("decide", [P.approve, P.reject])
+def test_a_reused_number_does_not_pick_up_an_old_commit(kb, decide):
+    """换了索引库，提案编号从头来过：历史里同号、又动过同一篇的旧提交，不是这一条落的。"""
+    content = (kb.repo / API).read_text(encoding="utf-8").replace(OLD, NEW)
+    old = engine.land(
+        kb.conn,
+        kb.settings,
+        engine.Changeset(
+            subject="以前的 #1",
+            changes=(engine.Change("edit", API, content=content, base_version=content_version((kb.repo / API).read_bytes())),),
+        ),
+        Attribution(change_type="proposal", author="boss", proposed_by="boss", reviewed_by="boss", proposal_id=1),
+        viewer=BOSS,
+    )
+    assert old.ok and old.pushed, old
+    p = decide(kb.conn, BOSS, P.submit(kb.conn, BOSS, **DROP).id, "看过了")
+    assert p.id == 1 and publish.find_landed_commit(kb.conn, kb.settings, p) is None
+    unsure = dataclasses.replace(p, base_commit=None)
+    assert publish.find_landed_commit(kb.conn, kb.settings, unsure) == old.commit, "旧提交要真的撞上"
+    for i, base in enumerate((p.base_commit, None, "deadbeef" * 5)):  # 基准没记下、认不出来的也不能算
+        kb.conn.execute("UPDATE proposal SET base_commit = ? WHERE id = ?", (base, p.id))
+        commit_file(kb.repo, f"llm/services/x{i}.md", "# x\n", "站内留下的", as_bot=True)
+        out = _worker(kb).push_once()
+        assert (out["pushed"], out["merged"]) == (True, []), base
+        assert P.get(kb.conn, p.id).status == p.status
+
+
+def test_a_proposal_rejected_while_landing_is_settled_once_pushed(kb, tmp_path, monkeypatch):
+    p = P.approve(kb.conn, BOSS, P.submit(kb.conn, BOSS, **DROP).id, "好")
+    real = engine.land
+
+    def land(*args, **kwargs):
+        P.reject(kb.conn, BOSS, p.id, "正好这时候拒了")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "land", land)
+    git(kb.repo, "remote", "set-url", "origin", str(tmp_path / "no-such-remote"))
+    with pytest.raises(publish.PushFailed):
+        publish.publish(kb.conn, kb.settings, p, BOSS)
+    git(kb.repo, "remote", "set-url", "origin", str(kb.origin))
+    assert P.get(kb.conn, p.id).status == "rejected"
+    assert _worker(kb).push_once()["merged"] == [p.id], "内容真的推上去了"
 
 
 def test_with_nothing_to_push_the_push_job_stays_quiet(kb):

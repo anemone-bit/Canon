@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 
 import pytest
 
 from conftest import git, mcp_call, parse_trailers
+from canon.core import audit
 from canon.core.config import WRITEBACK_OFF, LlmSettings, Settings
 from canon.core.db import connect, init_schema
 from canon.core.version import content_version
 from canon.identity.access import viewer_from_db
 from canon.identity.auth import issue_api_token
+from canon.indexing.gitsync import head_sha
 from canon.writeback import contributions as C
-from canon.writeback import readiness, tooling
+from canon.writeback import engine, proposals, readiness, tooling
 from canon.writeback.proposals import EDIT_VIA
 
 API = "program/apis/crm/crm-Customer.md"
@@ -353,6 +356,115 @@ def test_tools_refuse_a_missing_configuration_and_a_bad_id_with_a_code(mcp):
     for name, args in (("review_contribution", {"action": "todo"}), ("update_todo", {"action": "claim"}), ("review_proposal", {"action": "approve"})):
         out = getattr(tooling, name)(conn, None, writer, id=1, **args)
         assert out["ok"] is False and out["code"] == "error", (name, out)
+
+
+# ── 已经做成的事，不因为一行流水写不进去就报失败 ─────────────────
+
+
+def _locked(*_args, **_kwargs):
+    raise sqlite3.OperationalError("database is locked")
+
+
+def _change(mcp, **extra):
+    doc = call(mcp, "lisi", "get_doc", {"basename": "crm-Customer"})
+    edit = {"op": "edit", "basename": "crm-Customer", "base_version": doc["version"], "replacements": [{"old": OLD, "new": NEW}]}
+    return {"message": "补上标题里的中文名", "changes": [edit], **extra}
+
+
+def _raw_call(mcp, who, name, args):
+    """不经 ``mcp_call``：那边遇到「Error executing tool」会先在解析 JSON 时炸掉，看不出是哪一种失败。"""
+    r = mcp.client.post(
+        "/mcp/",
+        headers={
+            "Accept": "application/json, text/event-stream",
+            "Authorization": f"Bearer {mcp.tokens[who]}",
+        },
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}},
+    )
+    return r.json()["result"]
+
+
+def test_a_landed_write_kb_is_reported_as_landed_even_when_no_audit_row_can_be_written(mcp, monkeypatch, caplog):
+    """报成失败的话，agent 会再写一遍。库正忙写不进审计时，落库照样是落了；少的那一行留在日志里。"""
+    args = _change(mcp)
+    monkeypatch.setattr(audit, "record", _locked)
+    result = _raw_call(mcp, "lisi", "write_kb", args)
+    assert result["isError"] is False, result
+    out = json.loads(result["content"][0]["text"])
+    assert out["ok"] is True and out["commit"] == head_sha(mcp.repo)
+    assert NEW in (mcp.repo / API).read_text(encoding="utf-8")
+    assert any("审计" in r.getMessage() and "write_kb" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("why", ["locked", "closed_meanwhile"])
+def test_a_landed_fix_says_so_when_the_todo_could_not_be_closed(mcp, monkeypatch, why):
+    """文档已经改了，只是贡献没收成尾：照实说，不能让人以为要重写。"""
+    cid = _contribute(mcp)
+    call(mcp, "lisi", "review_contribution", {"id": cid, "action": "todo", "claim": True})
+    args = _change(mcp, todo_id=cid)
+    if why == "locked":
+        monkeypatch.setattr(C, "mark_fixed", _locked)
+    else:  # 落库那几秒里别人把它判成了无需修改
+        real = engine.land
+
+        def land_then_closed(*a, **kw):
+            landed = real(*a, **kw)
+            conn = _db(mcp)
+            conn.execute("UPDATE contribution SET status = 'rejected' WHERE id = ?", (cid,))
+            conn.close()
+            return landed
+
+        monkeypatch.setattr(engine, "land", land_then_closed)
+    out = call(mcp, "lisi", "write_kb", args)
+    assert out["ok"] is True and out["commit"] == head_sha(mcp.repo), out
+    assert out["todo"] == {"id": cid, "status": "todo" if why == "locked" else "rejected"}
+    assert f"#{cid}" in out["note"] and "已落库" in out["note"], out
+
+
+def test_an_adopted_draft_that_landed_is_not_reported_as_a_failure(mcp, monkeypatch):
+    cid = _contribute(mcp)
+    _draft(mcp, cid)
+    monkeypatch.setattr(C, "mark_landed", _locked)
+    out = call(mcp, "lisi", "review_contribution", {"id": cid, "action": "adopt"})
+    assert out["ok"] is True and out["commit"] == head_sha(mcp.repo), out
+    assert out["contribution"] == {"id": cid, "status": "pending"} and f"#{cid}" in out["note"]
+
+
+@pytest.mark.parametrize("lost", ["proposal_merged", "status"])
+def test_an_approved_proposal_that_landed_is_not_reported_as_a_crash(mcp, monkeypatch, lost):
+    """少一行「已合入」的审计：照样算成。连状态都没记上：说清已经落库，稍后重推会按署名补上。"""
+    proposed = call(mcp, "wangwu", "propose_edit", {"kind": "delete", "basename": "crm-Customer", "content": "", "rationale": "接口下线了"})
+    pid = proposed["proposal_id"]
+    if lost == "status":
+        monkeypatch.setattr(proposals, "mark_merged", _locked)
+    else:
+        real = audit.record
+        monkeypatch.setattr(
+            audit, "record", lambda *a, **kw: _locked() if kw.get("action") == lost else real(*a, **kw)
+        )
+    out = call(mcp, "lisi", "review_proposal", {"id": pid, "action": "approve", "note": "下线"})
+    assert not (mcp.repo / API).exists()
+    if lost == "status":
+        assert (out["ok"], out["code"], out["status"]) == (False, "pending_push", "approved_pending_push"), out
+        assert "已通过并落库" in out["reason"]
+    else:
+        assert (out["ok"], out["status"]) == (True, "merged"), out
+
+
+@pytest.mark.parametrize(
+    "tool,table,args",
+    [
+        ("submit_contribution", "contribution", {"type": "error", "description": "标题少了中文名", "basename": "crm-Customer"}),
+        ("propose_edit", "proposal", {"kind": "delete", "basename": "crm-Customer", "content": "", "rationale": "接口下线了"}),
+    ],
+)
+def test_a_submission_is_stored_whole_or_not_at_all(mcp, monkeypatch, tool, table, args):
+    """审计写不进去就整条不收：收了却报失败，agent 再提一次就成了两条。"""
+    monkeypatch.setattr(audit, "record", _locked)
+    assert _raw_call(mcp, "lisi", tool, args)["isError"] is True
+    conn = _db(mcp)
+    assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+    conn.close()
 
 
 # ── 审提案 ───────────────────────────────────────────────────────

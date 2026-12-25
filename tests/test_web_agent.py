@@ -7,7 +7,11 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -259,3 +263,153 @@ def test_old_history_with_private_tool_pointers_still_gets_an_answer(agent_clien
     assert r.status_code == 200
     assert [n for n, _ in sse(r)] == ["text", "done"]
     assert all(m.role != "tool" for m in provider.seen[0])
+
+
+# ── 历史超限：要回一句人看得懂的话 ─────────────────────────
+
+
+@pytest.mark.parametrize(
+    "messages, said",
+    [
+        ([{"role": "user", "content": "问"}] * 201, "新会话"),
+        ([{"role": "assistant", "content": "字" * 20_001}, {"role": "user", "content": "问"}], "20000 字"),
+    ],
+)
+def test_a_history_over_the_limit_is_refused_with_a_readable_reason(agent_client, messages, said):
+    """校验器自带的 422 是一个列表，前端认不出，用户只看到「请求失败（422）」，不知道该新开一段。"""
+    r = agent_client.post("/api/agent/ask", json={"messages": messages})
+    assert r.status_code == 422
+    assert isinstance(r.json()["detail"], str) and said in r.json()["detail"]
+
+
+def test_a_history_right_at_the_limit_is_still_answered(agent_client, monkeypatch):
+    patch_provider(monkeypatch, Scripted([TextDelta("好"), Stop("end_turn")]))
+    messages = [{"role": "user", "content": "字" * 20_000}] * 200
+    assert agent_client.post("/api/agent/ask", json={"messages": messages}).status_code == 200
+
+
+# ── 同时回答的上限 ──────────────────────────────────────────
+
+ASK = {"messages": [{"role": "user", "content": "在吗"}]}
+
+
+class Stuck:
+    """模型端卡住：接了请求，``gate`` 放行之前一个字都不回。"""
+
+    def __init__(self):
+        self.gate = threading.Event()
+        self.entered = threading.Semaphore(0)
+
+    def stream(self, *, system, messages, tools):
+        self.entered.release()
+        self.gate.wait(20)
+        yield TextDelta("终于")
+        yield Stop("end_turn")
+
+    def wait_for(self, n):
+        for _ in range(n):
+            assert self.entered.acquire(timeout=10), "该开始的回答没开始"
+
+
+def _ask_as(client, user):
+    client.app.state.viewer = viewer_for(user, ("admin",))
+    return client.post("/api/agent/ask", json=ASK)
+
+
+def test_one_person_gets_at_most_three_answers_at_a_time(agent_client, monkeypatch):
+    """每个回答占一条工作线程；一个人停了又问、问了又停，不能把全站的线程都占走。"""
+    stuck = Stuck()
+    patch_provider(monkeypatch, stuck)
+    with ThreadPoolExecutor(3) as pool:
+        running = [pool.submit(agent_client.post, "/api/agent/ask", json=ASK) for _ in range(3)]
+        stuck.wait_for(3)
+        refused = agent_client.post("/api/agent/ask", json=ASK)
+        stuck.gate.set()
+        assert [f.result().status_code for f in running] == [200, 200, 200]
+    assert refused.status_code == 429
+    assert "稍后再" in refused.json()["detail"] and "3 个" in refused.json()["detail"]
+    assert agent_client.post("/api/agent/ask", json=ASK).status_code == 200, "答完就把位置让出来"
+
+
+def test_the_whole_site_gets_at_most_sixteen_answers_at_a_time(agent_client, monkeypatch):
+    stuck = Stuck()
+    patch_provider(monkeypatch, stuck)
+    running = []
+    with ThreadPoolExecutor(16) as pool:
+        for i in range(16):  # 换人要等上一个进去了再换：身份是从 app.state 上现取的
+            running.append(pool.submit(_ask_as, agent_client, f"u{i}"))
+            stuck.wait_for(1)
+        refused = _ask_as(agent_client, "latecomer")
+        others = agent_client.get("/api/nav")
+        stuck.gate.set()
+        assert {f.result().status_code for f in running} == {200}
+    assert refused.status_code == 429 and "稍后再" in refused.json()["detail"]
+    assert others.status_code == 200, "问答占满了，别的页面照常"
+    assert _ask_as(agent_client, "latecomer").status_code == 200
+
+
+def test_an_answer_that_blows_up_gives_its_place_back(agent_client, monkeypatch):
+    class Boom:
+        def stream(self, **_):
+            raise RuntimeError("没料到的错")
+            yield
+
+    patch_provider(monkeypatch, Boom())
+    for _ in range(4):
+        with pytest.raises(RuntimeError):
+            agent_client.post("/api/agent/ask", json=ASK)
+    patch_provider(monkeypatch, Scripted([TextDelta("好"), Stop("end_turn")]))
+    assert agent_client.post("/api/agent/ask", json=ASK).status_code == 200
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+@pytest.mark.parametrize("gone_at", ["before_the_first_byte", "midway"])
+def test_a_client_that_hangs_up_gives_its_place_back(agent_client, monkeypatch, spec_version, gone_at):
+    """用户点「停止」或关掉页面。流一个字都没开始时也算：那种情况下生成器自己的 ``finally`` 根本不会跑。"""
+
+    class Chatty:
+        def stream(self, *, system, messages, tools):
+            for _ in range(200):
+                time.sleep(0.005)
+                yield TextDelta("字")
+            yield Stop("end_turn")
+
+    patch_provider(monkeypatch, Chatty())
+    app = agent_client.app
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": spec_version},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/agent/ask",
+        "raw_path": b"/api/agent/ask",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("1.2.3.4", 1),
+        "server": ("t", 80),
+        "state": {},
+    }
+
+    async def one():
+        gone = anyio.Event()
+        inbox = [{"type": "http.request", "body": json.dumps(ASK).encode(), "more_body": False}]
+
+        async def receive():
+            if inbox:
+                return inbox.pop()
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if gone_at == "before_the_first_byte" or message["type"] == "http.response.body":
+                gone.set()
+                raise OSError("对方已经挂断")
+
+        with pytest.raises(BaseException):  # noqa: B017,PT011 ——哪一层抛什么不是这里要验的
+            await app(dict(scope), receive, send)
+
+    for _ in range(4):
+        anyio.run(one)
+    assert agent_client.post("/api/agent/ask", json=ASK).status_code == 200

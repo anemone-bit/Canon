@@ -51,6 +51,11 @@ describe('压缩灰章', () => {
     expect(wrapper.text()).toContain('已压缩 3 条早期工具结果')
   })
 
+  it('对话太长、前面的没有发出去：同样一行灰字说出来', () => {
+    const wrapper = mount(ChatMessage, { props: { message: assistantMessage({ trimmed: true }) } })
+    expect(wrapper.get('.compacted').text()).toBe('对话太长，前面的一部分没有发给模型。')
+  })
+
   it('没压缩就不出章', () => {
     const wrapper = mount(ChatMessage, {
       props: { message: assistantMessage() },

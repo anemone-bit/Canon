@@ -1,6 +1,6 @@
 """投递：把待发队列里到点的行发出去。每一轮（worker 一个 tick）：
 
-1. 通知没生效（``notify.enabled``）→ 什么都不做；
+1. 通知没生效（``notify.enabled``）→ 什么都不做。停过一阵再开，积压的摘要与告警已经过期，标 skipped 不发（``_stale``）；
 2. 取到点的至多 50 行。其中**群里的待审**（``contribution_pending`` / ``proposal_pending``）先逐条复核，
    还剩 ``MERGE_FROM`` 条及以上就合成一条「N 条新的待审」发出（这批行同成同败），不够就逐条发；
 3. 其余行逐条：渲染（同时复核）→ **先占 60 秒租约**（``outbox.lease``）→ 发 → **立刻**标记。先发后标，崩在中间
@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import sqlite3
 import time
@@ -26,7 +27,7 @@ from typing import Any
 
 from canon.core.audit import now_iso
 from canon.notify import enabled, lark, outbox, render
-from canon.notify.collect import SKIP_CHANGED
+from canon.notify.collect import MAX_AGE_HOURS, SKIP_CHANGED
 from canon.notify.events import GROUP
 from canon.notify.lark import LarkError, Transport
 
@@ -43,6 +44,7 @@ FETCH = 50
 _REVIEW_KINDS = ("contribution_pending", "proposal_pending")
 
 SKIP_NO_GROUP = "通知机器人没配"
+SKIP_STALE = "已过期"
 #: 测试消息发不出去的原因（没配）；告诉人去哪配：后台「系统设置」配通知机器人
 _NOT_CONFIGURED = f"{SKIP_NO_GROUP}（在「系统设置」里配通知机器人）"
 
@@ -59,6 +61,18 @@ def _unroutable(lark_settings: Any, channel: str) -> str | None:
     if channel == GROUP:
         return None if _hook(lark_settings) is not None else SKIP_NO_GROUP
     return f"不认识的通道：{channel}"
+
+
+def _stale(row: outbox.Notification, now: datetime.datetime | None) -> bool:
+    """摘要或告警，到点之后过了 ``MAX_AGE_HOURS`` 还没发出去：中间通知停过一阵，再发会被当成现在的事。
+
+    待审的不看时间，渲染时按当前状态复核。从 ``next_try_at`` 算、不从 ``created_at`` 算：人用 ``retry`` 点名重发的，
+    到点时刻是刚才，照发。
+    """
+    if row.kind != "digest" and not row.kind.startswith("alert_"):
+        return False
+    overdue = outbox.now_cst(now) - datetime.datetime.fromisoformat(row.next_try_at)
+    return overdue > datetime.timedelta(hours=MAX_AGE_HOURS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,8 +130,10 @@ class _Round:
     # ── 复核与渲染 ──────────────────────────────────────────────
 
     def prepare(self, row: outbox.Notification) -> _Ready | None:
-        """通道还在、渲染得出 → 可以发的 ``_Ready``；否则这一行已被标掉，返回 None。"""
+        """通道还在、没过期、渲染得出 → 可以发的 ``_Ready``；否则这一行已被标掉，返回 None。"""
         problem = _unroutable(self.lark, row.channel)
+        if problem is None and _stale(row, self.now):
+            problem = SKIP_STALE
         if problem:
             self.skip(row, problem)
             return None

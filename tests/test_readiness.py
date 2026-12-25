@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime
+import os
 import subprocess
+import time
 
 import pytest
 
@@ -254,6 +256,50 @@ def test_discard_unpushed_with_discard_uncommitted_still_discards_both(wb):
     assert report.ready is True
     assert (wb.repo / "README.md").read_bytes() == original
     assert head_sha(wb.repo) == git(wb.origin, "rev-parse", "main").strip()
+
+
+def _index_lock(repo, *, minutes):
+    """git 写到一半被强杀留下的锁。"""
+    lock = repo / ".git" / "index.lock"
+    lock.write_bytes(b"")
+    then = time.time() - minutes * 60
+    os.utime(lock, (then, then))
+    return lock
+
+
+def test_a_leftover_index_lock_is_not_ready(wb):
+    _index_lock(wb.repo, minutes=0)
+    reason = readiness.quick_check(wb.repo, wb.settings.maint_dir)
+    assert "index.lock" in reason and "writeback repair" in reason
+
+
+def test_repair_removes_an_index_lock_nobody_can_still_hold(wb):
+    """容器在一次保存中间被杀：之后每次写入都失败，照提示修一次就该好。"""
+    lock = _index_lock(wb.repo, minutes=30)
+    report = repair(wb.conn, wb.settings)
+    assert report.ready is True and not lock.exists()
+    assert any("index.lock" in line and "30 分钟" in line for line in report.lines), "删了什么要说出来"
+    assert any(r["action"] == "writeback_repair" for r in recent(wb.conn))
+    commit_file(wb.repo, "README.md", "# 又能写了\n", "改一笔")
+
+
+def test_repair_leaves_a_fresh_index_lock_alone(wb):
+    """刚出现的锁可能还有 git 在用：不删，也不去做会撞上它的丢弃。"""
+    lock = _index_lock(wb.repo, minutes=1)
+    (wb.repo / "README.md").write_text("误改\n", encoding="utf-8")
+    report = repair(wb.conn, wb.settings, discard_uncommitted=True)
+    assert report.ready is False and lock.exists()
+    assert any("10 分钟" in line for line in report.lines), "告诉他等多久再来"
+    assert (wb.repo / "README.md").read_text(encoding="utf-8") == "误改\n"
+
+
+def test_repair_clears_the_lock_before_discarding(wb):
+    """写到一半被杀，锁和改动一起留下：一次就收拾干净。"""
+    original = (wb.repo / "README.md").read_bytes()
+    _index_lock(wb.repo, minutes=30)
+    (wb.repo / "README.md").write_text("误改\n", encoding="utf-8")
+    assert repair(wb.conn, wb.settings, discard_uncommitted=True).ready is True
+    assert (wb.repo / "README.md").read_bytes() == original
 
 
 def test_the_cli_status_and_repair(wb, capsys):

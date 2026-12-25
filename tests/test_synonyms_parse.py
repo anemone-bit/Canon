@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 from synonym_helpers import lexicon_doc
 
 from canon.parse.synonyms import Parsed, parse_synonym_doc, prepare_synonyms, term_tokens
@@ -79,3 +81,10 @@ def test_a_document_without_any_group_says_so_once():
     assert prepare_synonyms(None) == Parsed((), ())                          # 文档不存在：没有问题
     every_row_bad = prepare_synonyms(lexicon_doc("| ——、…… | | |"))         # 已经有别的问题：不再加这一条
     assert every_row_bad.groups == () and every_row_bad.issues and NO_GROUPS not in [i.problem for i in every_row_bad.issues]
+
+
+def test_a_wide_gap_inside_a_term_does_not_stall_parsing():
+    started = time.monotonic()
+    p = parse_synonym_doc(lexicon_doc(f"| 付{' ' * 100_000}款、`** 存款 **` | | |"))
+    assert texts(p) == [["存款"]] and len(p.issues) == 1
+    assert time.monotonic() - started < 10

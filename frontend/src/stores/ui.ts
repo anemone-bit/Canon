@@ -60,6 +60,13 @@ export const useUi = defineStore('ui', () => {
     connectOpen.value = false
   }
 
+  /** 换人时收回开着的面板与临时选择；treeOpen 是这台浏览器的偏好，不动。 */
+  function reset() {
+    navDrawerOpen.value = false
+    connectOpen.value = false
+    connectAllowWrite.value = false
+  }
+
   return {
     treeOpen,
     navDrawerOpen,
@@ -70,5 +77,6 @@ export const useUi = defineStore('ui', () => {
     closeNavDrawer,
     openConnect,
     closeConnect,
+    reset,
   }
 })

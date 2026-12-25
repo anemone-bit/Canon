@@ -2,7 +2,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import type { VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, inject } from 'vue'
+import type { Component } from 'vue'
 import { RouterView, createMemoryHistory, createRouter } from 'vue-router'
 
 import type { ContributionItem, NotifyStatus, Proposal, Session } from '../types'
@@ -18,6 +19,7 @@ vi.mock('../api', async () => {
 })
 
 import { ApiError } from '../api'
+import { LIST_CHANGED } from '../components/contrib/listChanged'
 import { useSession } from '../stores/session'
 import { useToast } from '../stores/toast'
 import ReviewView from './ReviewView.vue'
@@ -72,7 +74,7 @@ function signIn(over: Partial<Session> = {}) {
 
 let wrapper: VueWrapper | null = null
 
-async function mountAt(path: string) {
+async function mountAt(path: string, Contribution: Component = Stub) {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
@@ -81,7 +83,7 @@ async function mountAt(path: string) {
         name: 'review',
         component: ReviewView,
         children: [
-          { path: 'c/:id(\\d+)', name: 'review-contribution', component: Stub, props: (r) => ({ id: Number(r.params.id) }) },
+          { path: 'c/:id(\\d+)', name: 'review-contribution', component: Contribution, props: (r) => ({ id: Number(r.params.id) }) },
           { path: 'p/:id(\\d+)', name: 'review-proposal', component: Stub, props: (r) => ({ id: Number(r.params.id) }) },
         ],
       },
@@ -211,6 +213,25 @@ describe('审核台', () => {
     expect(contributions).toHaveBeenCalledTimes(2)
     expect(adminWriteback).toHaveBeenCalledTimes(2)
     expect(wrapper.get('.wbstrip').text()).toContain('未推送 3')
+  })
+
+  it('动作还在路上就从一条贡献切到一份提案：右栏换了组件，返回时列表照样重拉', async () => {
+    let done!: () => void
+    const Slow = defineComponent({
+      props: { id: { type: Number, required: true } },
+      setup() {
+        done = inject(LIST_CHANGED)!
+        return () => h('div', '贡献')
+      },
+    })
+    const { router } = await mountAt('/review/c/57', Slow)
+    const finish = done
+    await router.push('/review/p/12')
+    await flushPromises()
+    const before = contributions.mock.calls.length
+    finish()
+    await flushPromises()
+    expect(contributions).toHaveBeenCalledTimes(before + 1)
   })
 
   it('admin：通过了但没推上去的提案也在待审核里、行上标着「已通过·待推送」（只有 admin 能重推）；不是 admin 不去取', async () => {
